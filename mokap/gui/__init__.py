@@ -1,5 +1,5 @@
 import sys
-from PySide6.QtWidgets import QMessageBox, QTextEdit
+from PySide6.QtWidgets import QApplication, QMessageBox, QTextEdit
 
 # The GUI Logger is the very first thing we declare and instantiate so it can capture everything!
 
@@ -47,4 +47,4 @@ class GUILogger:
 GUI_LOGGER = GUILogger()
 
 # These are imported by the main script mokap.py
-from mokap.gui.widgets.widget_main import QApplication, MainControls
+from mokap.gui.widgets.widget_main import MainControls

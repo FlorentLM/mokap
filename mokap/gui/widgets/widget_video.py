@@ -52,7 +52,7 @@ class RecordingVideoWindow(VideoWindowBase):
     def _init_specific_ui(self):
         """Create Recording-specific UI elements."""
 
-        # ──── ──── Overlays ──── ────
+        # Overlays
 
         # Crosshairs
         crosshair_pen = pg.mkPen(color='w', style=Qt.DotLine)
@@ -103,7 +103,7 @@ class RecordingVideoWindow(VideoWindowBase):
         # Mouse events for magnifier
         self.graphics_widget.scene().installEventFilter(self)
 
-        # ──── ──── Right panel layout ──── ────
+        # Right panel layout
         right_layout = QHBoxLayout(self.RIGHT_GROUP)
         right_layout.setContentsMargins(5, 5, 5, 5)
 
@@ -224,7 +224,7 @@ class RecordingVideoWindow(VideoWindowBase):
         right_layout.addWidget(sliders_widget)
         right_layout.addWidget(sync_group)
 
-        # ──── ──── Additional controls (Buttons) ──── ────
+        # Additional controls (Buttons)
 
         additional_widget = QWidget()
         additional_layout = QVBoxLayout(additional_widget)
@@ -257,7 +257,7 @@ class RecordingVideoWindow(VideoWindowBase):
         additional_layout.addWidget(buttons_row)
         right_layout.addWidget(additional_widget)
 
-    # ──────────────────────────────── Various helpers ────────────────────────────────
+    # Various helpers
 
     def _log_map(self, value, min_val, max_val, slider_min, slider_max):
         """Map value to log-scale slider position."""
@@ -318,7 +318,7 @@ class RecordingVideoWindow(VideoWindowBase):
                 if not window.camera_controls_sync_checks[label].isChecked():
                     continue  # This camera opted out of sync
                 if window._hw_camera.hardware_triggered and label == 'framerate':
-                    continue  # This should never happen since the checkbox is disabled in hardware mode. But still
+                    continue  # disabled in hardware mode, but just in case
 
                 # Set on this camera
                 setattr(window._hw_camera, label, value)
@@ -397,7 +397,7 @@ class RecordingVideoWindow(VideoWindowBase):
     def _set_warning_indicator(self, visible: bool):
         self.warning_text.setVisible(visible)
 
-    # ──────────────────────────────── Display update ────────────────────────────────
+    # Display update
 
     def eventFilter(self, watched_obj, event):
         """
@@ -449,59 +449,44 @@ class RecordingVideoWindow(VideoWindowBase):
 
         return super().eventFilter(watched_obj, event)
 
-    # ──────────────────────────────── Display update ────────────────────────────────
+    # Display update
 
     def _annotate_frame(self):
-        """
-        Copies the frame to display buffer and handles Magnifier slicing.
-        """
+        """Copy the frame to the display buffer and update the magnifier if visible."""
         if self._latest_frame is None:
             return
 
         # Copy raw frame to display buffer
         np.copyto(self._latest_display_frame, self._latest_frame)
-        self._latest_frame = None  # mark as consumed
+        self._latest_frame = None  # and mark it as consumed
 
-        # Magnifier
         if not self.magnifier_group.isVisible():
             return
 
-        # Calculate coordinates based on target center (0.0-1.0)
+        # Source rect in image coords, centred on the target (0-1 normalised), clamped to the image
         view_target_cx = self.magn_target_cx * self._source_width
         view_target_cy = self.magn_target_cy * self._source_height
-
-        # Calculate top-left corner of the source rectangle
         source_rect_x = view_target_cx - self.magn_window_w / 2
         source_rect_y = view_target_cy - self.magn_window_h / 2
-
-        # Clamp to image boundaries
         source_rect_x = max(0, min(self._source_width - self.magn_window_w, source_rect_x))
         source_rect_y = max(0, min(self._source_height - self.magn_window_h, source_rect_y))
 
-        # Update the yellow rectangle showing WHAT is being magnified
         self.magnifier_source_rect.setRect(source_rect_x, source_rect_y, self.magn_window_w, self.magn_window_h)
 
-        # Slice the numpy array
         slice_x1 = int(source_rect_x)
         slice_x2 = slice_x1 + self.magn_window_w
         slice_y1 = int(source_rect_y)
         slice_y2 = slice_y1 + self.magn_window_h
-
-        # Extract the ROI
         magnifier_source_data = self._latest_display_frame[slice_y1:slice_y2, slice_x1:slice_x2]
-
-        # Update the item inside the magnifier group
         self.magnifier_item.setImageData(magnifier_source_data)
 
-        # Apply zoom scale from the vertical slider
         scale = self.magn_slider.value()
         self.magnifier_item.setScale(scale)
 
-        # Update the border around the magnifier window to match the scale
         scaled_rect = self.magnifier_item.mapRectToParent(self.magnifier_item.boundingRect())
         self.magnifier_border.setRect(scaled_rect)
 
-    # ──────────────────────────────── Update ────────────────────────────────
+    # Update
 
     def _update_slow(self):
         """Override slow update to sync indicator states."""
@@ -544,28 +529,31 @@ class CalibrationVideoWindow(VideoWindowBase):
         # Data stores for plotting
         self.live_error_deque = deque(maxlen=MAX_PLOT_WIDTH)
         self.historical_errors_data = []
+        self._error_plot_autoranged = False  # tracks Y-range mode
 
         # Data stores for overlays
         self.latest_detected_points = np.zeros((0, 2))
         self.latest_reprojected_points = np.zeros((0, 2))
         self.latest_detected_ids = np.array([])
 
+        self._warned_no_sync_index = False
+
         # Lucida CameraModel from the shared rig (for calibration parameters)
         self._cam = self._mainwindow.rig[self._hw_cam_name]
 
-        # ──── ──── Detector (CPU-heavy, separate thread) ──── ────
+        # Detector (CPU-heavy, separate thread)
         self._detector = DetectorWorker(self._cam, board_params)
         self._detector_thread = QThread()
         self._detector.moveToThread(self._detector_thread)
         self._detector_busy = False
 
-        # ──── ──── Calibration worker (stateful, separate thread) ──── ────
+        # Calibration worker (stateful, separate thread)
         self._worker = MonocularWorker(self._cam, board_params)
         self._worker_thread = QThread()
         self._worker.moveToThread(self._worker_thread)
         self._worker_blocking = False
 
-        # ──── ──── Wire up signals ──── ────
+        # Wire up signals
 
         # Frame dispatch: this window -> detector
         self.frame_ready.connect(self._detector.handle_frame, Qt.QueuedConnection)
@@ -599,7 +587,7 @@ class CalibrationVideoWindow(VideoWindowBase):
         layout = QHBoxLayout(self.RIGHT_GROUP)
         layout.setContentsMargins(5, 5, 5, 5)
 
-        # ──── ──── Overlays ──── ────
+        # Overlays
 
         # Computing indicator
         self.computing_text = pg.TextItem(anchor=(0.5, 0.5), color=(255, 255, 255))
@@ -639,16 +627,26 @@ class CalibrationVideoWindow(VideoWindowBase):
         )
         self.view_box.addItem(self.detection_points_item)
 
+        # Extrinsics-stage: outlines of the last few multiview-consensus board detections
+        self.board_history_items = []
+        for color in board_history_colors():
+            item = pg.PlotDataItem(pen=pg.mkPen(color=color, width=2), connect='all')
+            item.hide()
+            self.view_box.addItem(item)
+            self.board_history_items.append(item)
+
         # Z-order
         self.image_item.setZValue(0)
         self.coverage_overlay_item.setZValue(1)
         self.perimeter_item.setZValue(2)
         self.reprojection_points_item.setZValue(3)
         self.detection_points_item.setZValue(4)
+        for item in self.board_history_items:
+            item.setZValue(4)
         self.stats_text.setZValue(5)
         self.computing_text.setZValue(6)
 
-        # ──── ──── Sampling controls ──── ────
+        # Sampling controls
         sampling_group = QWidget()
         sampling_layout = QVBoxLayout(sampling_group)
 
@@ -697,7 +695,7 @@ class CalibrationVideoWindow(VideoWindowBase):
         sampling_layout.addWidget(intrinsics_btns)
         layout.addWidget(sampling_group)
 
-        # ──── ──── Error plot ──── ────
+        # Error plot
         self.error_plot = pg.PlotWidget(title="Reprojection Error")
         self.error_plot.setStyleSheet("background-color: black;")
         self.error_plot.setLabel('left', 'Error (pixels)')
@@ -718,7 +716,7 @@ class CalibrationVideoWindow(VideoWindowBase):
 
         self.video_container_layout.addWidget(self.error_plot, 1)
 
-        # ──── ──── Save / load ──── ────
+        # Save / load
         io_group = QGroupBox("Load/Save")
         io_group.setMinimumWidth(250)
         io_group.setMaximumWidth(250)
@@ -739,7 +737,7 @@ class CalibrationVideoWindow(VideoWindowBase):
 
         layout.addWidget(io_group)
 
-    # ──────────────────────────────── Worker control ────────────────────────────────
+    # Worker control
 
     def _pause_worker(self):
         """Pause both detector and calibration worker."""
@@ -751,7 +749,7 @@ class CalibrationVideoWindow(VideoWindowBase):
         self._detector.set_paused(False)
         self._worker.set_paused(False)
 
-    # ──────────────────────────────── Frame processing ────────────────────────────────
+    # Frame processing
 
     def _send_frame_for_processing(self):
         """Send frame to detector thread if pipeline is ready."""
@@ -759,7 +757,15 @@ class CalibrationVideoWindow(VideoWindowBase):
             return
 
         if self._latest_frame is not None:
-            frame_idx = self._current_frame_data.get('frame_number', 0)
+            # 'sync_index' is the per-frame index that is comparable across cameras
+            # (the hardware 'frame_number' is a per-camera counter that drifts on dropped frames)
+            frame_idx = self._current_frame_data.get('sync_index')
+            if frame_idx is None:
+                frame_idx = self._current_frame_data.get('frame_number', 0)
+                if not self._warned_no_sync_index:
+                    logger.warning(f"[{self.name}] No sync_index in frame metadata, falling back to per-camera "
+                                   f"frame_number. Multiview calibration needs a valid system framerate to sync.")
+                    self._warned_no_sync_index = True
             self._detector_busy = True
             self.frame_ready.emit(self._latest_frame, frame_idx)
 
@@ -793,16 +799,14 @@ class CalibrationVideoWindow(VideoWindowBase):
             self.reprojection_points_item.clear()
             self.perimeter_item.clear()
 
-    # ──────────────────────────────── Signal handlers ────────────────────────────────
+    # Signal handlers
 
     @Slot()
     def _on_detector_finished(self):
-        """Called when detector finishes processing a frame. Clears busy flag."""
         self._detector_busy = False
 
     @Slot()
     def _on_detection_updated(self):
-        """Handle detection update from worker."""
         det = self._worker.latest_detection
 
         if det is not None and det.valid:
@@ -814,7 +818,6 @@ class CalibrationVideoWindow(VideoWindowBase):
 
     @Slot()
     def _on_coverage_updated(self):
-        """Handle coverage update from worker."""
         tool = self._worker.tool
 
         grid = tool.coverage_grid
@@ -839,13 +842,10 @@ class CalibrationVideoWindow(VideoWindowBase):
 
     @Slot()
     def _on_intrinsics_updated(self):
-        """Handle intrinsics update from worker."""
         cam = self._cam
 
         with cam.intrinsics.locked():
-            # Get the per-view errors from the optimisation stats
             rms_per_view = cam.intrinsics.stats.get('rms_per_view', [])
-            # overall_rms = cam.intrinsics.rms
 
         if not rms_per_view:
             return
@@ -877,40 +877,35 @@ class CalibrationVideoWindow(VideoWindowBase):
 
     @Slot()
     def _on_pose_updated(self):
-        """Handle pose update from worker."""
-
-        # Handle reprojection overlays
         reprojected = self._worker.tool.reproject()
         if reprojected is not None:
             self.latest_reprojected_points = reprojected
         else:
             self.latest_reprojected_points = np.zeros((0, 2))
 
-        # Handle live error plot
-        # The worker calculates RMS during estimate_pose and stores it in cam.extrinsics
+        # estimate_pose() computed this and stored it on cam.extrinsics
         current_rms = self._cam.extrinsics.rms
 
         if current_rms is not None and self._worker.tool.pose_valid:
             self.live_error_deque.append(current_rms)
-
-            # Update the curve
             self.live_error_curve.setData(np.array(self.live_error_deque))
 
             # Dynamic Y-range scaling if error jumps high
-            if current_rms > 5.0:
-                self.error_plot.enableAutoRange(axis='y')
-            else:
-                self.error_plot.setYRange(0, 5.0)
+            is_high = current_rms > 5.0
+            if is_high != self._error_plot_autoranged:
+                if is_high:
+                    self.error_plot.enableAutoRange(axis='y')
+                else:
+                    self.error_plot.setYRange(0, 5.0)
+                self._error_plot_autoranged = is_high
 
     @Slot(bool)
     def _on_worker_blocking(self, is_blocking: bool):
-        """Handle blocking state change from worker."""
         self._worker_blocking = is_blocking
         self.computing_text.setVisible(is_blocking)
 
     @Slot(int)
     def _on_stage_changed(self, stage: int):
-        """Handle calibration stage change."""
         is_intrinsics = (stage == 0)
 
         self.auto_sample_check.setEnabled(is_intrinsics)
@@ -923,7 +918,37 @@ class CalibrationVideoWindow(VideoWindowBase):
             self.auto_sample_check.setChecked(False)
             self.auto_compute_check.setChecked(False)
 
-    # ──────────────────────────────── UI actions ────────────────────────────────
+        # MonocularWorker stops updating the coverage/reprojection overlays outside Stage 0,
+        # so hide and clear them
+        self.coverage_overlay_item.setVisible(is_intrinsics)
+        self.reprojection_points_item.setVisible(is_intrinsics)
+        self.perimeter_item.setVisible(is_intrinsics)
+        if is_intrinsics:
+            self.coverage_overlay_item.clear()
+            self.reprojection_points_item.clear()
+            self.perimeter_item.clear()
+        else:
+            for item in self.board_history_items:
+                item.clear()
+                item.hide()
+
+    @Slot(dict)
+    def _on_board_history_updated(self, history_by_camera: dict):
+        """history_by_camera: {camera_name: [(4, 2) array, ...]}, oldest -> newest."""
+        points = history_by_camera.get(self._hw_cam_name, [])
+
+        for item, corners in zip(self.board_history_items, points):
+            valid = corners is not None and np.isfinite(corners).all()
+            if valid:
+                loop = np.vstack((corners, corners[:1]))
+                item.setData(x=loop[:, 0], y=loop[:, 1])
+            item.setVisible(valid)
+
+        for item in self.board_history_items[len(points):]:  # fewer poses than slots so far
+            item.clear()
+            item.hide()
+
+    # UI actions
 
     def _on_save_parameters(self):
         """Save intrinsics to file."""
@@ -941,11 +966,12 @@ class CalibrationVideoWindow(VideoWindowBase):
         """Load intrinsics from file."""
         file_path, _ = QFileDialog.getOpenFileName(
             self, "Load Intrinsics",
-            str(self._mainwindow.controller.full_path.parent),
+            self._mainwindow.get_calib_import_dir(),
             "TOML Files (*.toml)"
         )
 
         if file_path:
+            self._mainwindow.set_calib_import_dir(file_path)
             self._on_clear_intrinsics()
             self._worker.load_intrinsics(file_path)
             self.load_save_message.setText(f"Loading from\n{Path(file_path).name}")
@@ -984,17 +1010,14 @@ class CalibrationVideoWindow(VideoWindowBase):
         self.load_save_message.setText('')
         self.stats_text.setHtml('')
 
-    # ──────────────────────────────── Cleanup ────────────────────────────────
+    # Cleanup
 
     def cleanup(self):
         """Stop worker threads."""
-
-        # Stop detector thread
         if self._detector_thread.isRunning():
             self._detector_thread.quit()
             self._detector_thread.wait(2000)
 
-        # Stop worker thread
         if self._worker_thread.isRunning():
             self._worker_thread.quit()
             self._worker_thread.wait(2000)

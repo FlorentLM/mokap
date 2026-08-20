@@ -18,6 +18,28 @@ from lucida.calibration import CharucoBoard, ChessBoard
 logger = logging.getLogger(__name__)
 
 
+class CalibGLView(GLViewWidget):
+    """
+    GLViewWidget with swapped middle-drag pan modifiers.
+    """
+
+    def mouseMoveEvent(self, ev):
+        if ev.buttons() == Qt.MouseButton.MiddleButton:
+            lpos = ev.position() if hasattr(ev, 'position') else ev.localPos()
+            if not hasattr(self, 'mousePos'):
+                self.mousePos = lpos
+            diff = lpos - self.mousePos
+            self.mousePos = lpos
+
+            if ev.modifiers() & Qt.KeyboardModifier.ControlModifier:
+                self.pan(diff.x(), diff.y(), 0, relative='view-upright')  # stock default
+            else:
+                self.pan(diff.x(), 0, diff.y(), relative='view-upright')  # vertical pan
+            return
+
+        super().mouseMoveEvent(ev)
+
+
 class Viewer3D(SharedBase):
     """3D visualisation window."""
 
@@ -67,6 +89,10 @@ class Viewer3D(SharedBase):
         self._mainwindow.coordinator.broadcast_reset.connect(self._reset_view)
         self._mainwindow.coordinator.broadcast_anchor_camera_changed.connect(self._update_anchor_dropdown_ui)
 
+        self._mainwindow.multiview_worker.rig_transformed.connect(
+            lambda: self._reset_view(preserve_orientation=True)
+        )
+
         # UI -> Coordinator
         self.calibration_stage_combo.currentIndexChanged.connect(self._mainwindow.coordinator.set_stage)
         self.run_ba_button.clicked.connect(self._mainwindow.coordinator.trigger_refinement)
@@ -74,7 +100,7 @@ class Viewer3D(SharedBase):
     def _init_ui(self):
         main_layout = QHBoxLayout(self)
 
-        self.view = GLViewWidget()
+        self.view = CalibGLView()
         self.view.setWindowTitle('3D viewer')
         self.view.setBackgroundColor('k')
         main_layout.addWidget(self.view, 1)
@@ -184,9 +210,9 @@ class Viewer3D(SharedBase):
         for w in [self.board_type_combo, self.rows_spin, self.cols_spin,
                   self.sq_len_spin, self.marker_size_spin, self.margin_spin, self.padding_spin]:
             if hasattr(w, 'valueChanged'):
-                w.valueChanged.connect(self._slot_refresh_board_ui)
+                w.valueChanged.connect(self._on_board_field_changed)
             elif hasattr(w, 'currentTextChanged'):
-                w.currentTextChanged.connect(self._slot_refresh_board_ui)
+                w.currentTextChanged.connect(self._on_board_field_changed)
 
         panel_layout.addWidget(board_group)
 
@@ -243,6 +269,18 @@ class Viewer3D(SharedBase):
         self.global_gl_items['board_3d'].setVisible(False)
         self.view.addItem(self.global_gl_items['board_3d'])
 
+        # Extrinsics stage: outlines of the last few multiview-consensus board detections
+        board_history_items = []
+        for color in board_history_colors():
+            item = GLLinePlotItem(
+                pos=np.zeros((5, 3)), color=tuple(c / 255 for c in color),
+                width=2, antialias=self._antialiasing
+            )
+            item.setVisible(False)
+            self.view.addItem(item)
+            board_history_items.append(item)
+        self.global_gl_items['board_history'] = board_history_items
+
         grid = GLGridItem()
         grid.setSize(self._gridsize * 2, self._gridsize * 2, self._gridsize * 2)
         grid.setSpacing(self._gridsize * 0.1, self._gridsize * 0.1, self._gridsize * 0.1)
@@ -274,7 +312,15 @@ class Viewer3D(SharedBase):
             board_plot.setVisible(True)
         else:
             board_plot.setVisible(False)
-        pass
+
+        board_history_3d = scene_data.get('board_history_3d') or []
+        history_items = self.global_gl_items.get('board_history', [])
+        for item, corners in zip(history_items, board_history_3d):
+            loop = np.vstack((corners, corners[:1]))
+            item.setData(pos=loop)
+            item.setVisible(True)
+        for item in history_items[len(board_history_3d):]:
+            item.setVisible(False)
 
     def _update_camera_gl_items(self, cam_name, frustum_points, optical_axis, detection_points, is_ready):
         items = self._percamera_gl_items[cam_name]
@@ -333,7 +379,7 @@ class Viewer3D(SharedBase):
             return None
 
     @Slot()
-    def _slot_refresh_board_ui(self):
+    def _on_board_field_changed(self):
         if self.is_editing_board:
             board = self._create_board()
             if board:
@@ -396,7 +442,7 @@ class Viewer3D(SharedBase):
             new_board = self._create_board()
             if new_board:
                 self._mainwindow.board_params = new_board
-                self._mainwindow.coordinator.handle_board_change(new_board)
+                self._mainwindow.coordinator.update_board(new_board)
 
     @Slot()
     def _on_print_board(self):
@@ -426,46 +472,46 @@ class Viewer3D(SharedBase):
             self.global_gl_items['board_3d'].setVisible(False)
 
     @Slot()
-    def _reset_view(self):
-        """Reset the camera position to look at the centre."""
+    def _reset_view(self, preserve_orientation: bool = False):
+        """
+        Recompute the camera position to look at the rig's centre.
 
+        Args:
+            preserve_orientation: keep the current elevation/azimuth instead of resetting to (30, 45).
+        """
         if not self._mainwindow or not self._mainwindow.coordinator:
             return
 
         rig = self._mainwindow.coordinator.rig
 
-        # Get convergence point
-        cp = rig.convergence_point
+        # Orbit around the seed/anchor camera (at/near world origin by construction)
+        anchor = rig.anchor_camera
+        cp = anchor.center if anchor is not None else rig.convergence_point
 
-        # Get subject bounds to scale view distance
         bounds = rig.subject_bounds()
         dx = bounds['x'][1] - bounds['x'][0]
         dy = bounds['y'][1] - bounds['y'][0]
         dz = bounds['z'][1] - bounds['z'][0]
-
-        # Calculate scale factor based on volume size
         volume_max_dim = max(dx, dy, dz, self._gridsize)
 
         self.view.opts['center'] = QVector3D(float(cp[0]), float(cp[1]), float(cp[2]))
-        self.view.setCameraPosition(
-            distance=volume_max_dim * 2.5,
-            elevation=30,
-            azimuth=45
-        )
+        if preserve_orientation:
+            self.view.setCameraPosition(distance=volume_max_dim * 2.5)
+        else:
+            self.view.setCameraPosition(distance=volume_max_dim * 2.5, elevation=30, azimuth=45)
 
-        # Force a redraw
         self.view.update()
 
     @Slot()
     def _on_load_clicked(self):
-        start_dir = str(self._mainwindow.controller.full_path.parent)
         file_path, _ = QFileDialog.getOpenFileName(
             self, "Load Calibration",
-            start_dir,
+            self._mainwindow.get_calib_import_dir(),
             "TOML Files (*.toml)"
         )
 
         if file_path:
+            self._mainwindow.set_calib_import_dir(file_path)
             self._mainwindow.coordinator.load_calibration(file_path)
 
     @Slot()

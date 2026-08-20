@@ -9,6 +9,8 @@ from mokap.mokap_io import load_config
 def main():
     """ Main entry point for the Mokap GUI """
 
+    sys.setswitchinterval(0.001)
+
     app = QApplication(sys.argv)
 
     config_path = Path('./config.yaml')

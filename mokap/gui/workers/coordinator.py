@@ -8,18 +8,13 @@ logger = logging.getLogger(__name__)
 
 
 class CalibrationCoordinator(QObject):
-    """
-    Coordinates calibration stages across all workers.
-    """
+    """Coordinates calibration stage/anchor state across all workers."""
 
-    # Broadcast signals
     broadcast_stage = Signal(int)
     broadcast_board_changed = Signal(object)  # ChessBoard or CharucoBoard
     broadcast_reset = Signal()
     broadcast_parameters_loaded = Signal()
     broadcast_anchor_camera_changed = Signal(str)
-
-    # Signal to request multiview refinement
     request_refinement = Signal()
 
     def __init__(self, rig: 'CameraRig'):
@@ -28,7 +23,8 @@ class CalibrationCoordinator(QObject):
         self._rig = rig
         self._current_stage = 0
 
-        self._anchor_cam: Optional[str] = rig.anchor_camera
+        anchor = rig.anchor_camera  # a CameraModel or None (not a name)
+        self._anchor_cam: Optional[str] = anchor.name if anchor is not None else None
         if not self._anchor_cam and len(rig) > 0:
             self._anchor_cam = rig[0].name
 
@@ -36,49 +32,35 @@ class CalibrationCoordinator(QObject):
     def rig(self) -> 'CameraRig':
         return self._rig
 
-    # ────────────────────────────────  Stage management ────────────────────────────────
+    # Stage management
 
     @Slot(int)
     def set_stage(self, stage: int):
-        """
-        Set the calibration stage.
-        
-        Stage 0: Intrinsic calibration (monocular)
-        Stage 1: Extrinsic calibration (multiview)
-        """
+        """Set the calibration stage: 0 = Intrinsics (monocular), 1 = Extrinsics (multiview)."""
         if stage == self._current_stage:
             return
 
         logger.info(f"[Coordinator] Stage transition: {self._current_stage} -> {stage}")
-        
-        # Going back to stage 0 requires a full reset
+
         if stage == 0:
-            self.broadcast_reset.emit()
+            self.broadcast_reset.emit()  # going back to Intrinsics needs a full reset
 
         self._current_stage = stage
         self.broadcast_stage.emit(stage)
 
-    # ──────────────────────────────── Board management ────────────────────────────────
+    # Board management
 
     @Slot(object)
-    def handle_board_change(self, new_board: Union['ChessBoard', 'CharucoBoard']):
-        """
-        Handle calibration board parameter changes.
-        
-        This triggers a full system reset since all accumulated
-        calibration data is invalidated.
-        """
+    def update_board(self, new_board: Union['ChessBoard', 'CharucoBoard']):
+        """Swap the calibration board: invalidates all accumulated calibration data."""
         logger.info("[Coordinator] Board parameters changed. Triggering full reset.")
-        
-        # Force back to stage 0
+
         self._current_stage = 0
         self.broadcast_stage.emit(0)
-        
-        # Tell all workers to reset and use new board
         self.broadcast_reset.emit()
         self.broadcast_board_changed.emit(new_board)
 
-    # ──────────────────────────────── Seed camera ────────────────────────────────
+    # Seed camera
 
     @Slot(str)
     def set_seed_camera(self, camera_name: str):
@@ -97,7 +79,7 @@ class CalibrationCoordinator(QObject):
         self._anchor_cam = new_anchor_name
         self.broadcast_anchor_camera_changed.emit(new_anchor_name)
 
-    # ──────────────────────────────── Multiview refinement ────────────────────────────────
+    # Multiview refinement
 
     @Slot()
     def trigger_refinement(self):
@@ -107,18 +89,18 @@ class CalibrationCoordinator(QObject):
             return
 
         logger.info("[Coordinator] Triggering system-wide refinement...")
-        # Broadcast: all interested workers (Multiview) will react
         self.request_refinement.emit()
 
-    # ──────────────────────────────── Calibration I/O ────────────────────────────────
+    # Calibration I/O
 
     @Slot(str)
     def load_calibration(self, file_path: str):
-        """
-        Load calibration from a TOML file and update the CameraRig.
-        """
+        """Load calibration from a TOML file and update the CameraRig."""
         try:
             loaded_rig = CameraRig.load(file_path)
+
+            loaded_anchor = loaded_rig.anchor_camera
+            anchor_name = loaded_anchor.name if loaded_anchor is not None else self._anchor_cam
 
             has_all_extrinsics = True
             with self._rig.locked():
@@ -129,12 +111,13 @@ class CalibrationCoordinator(QObject):
 
                     self._rig[cam.name] = cam.copy()
 
-                    if not cam.extrinsics.is_set and not cam.name == self._anchor_cam:
+                    if not cam.extrinsics.is_set and not cam.name == anchor_name:
                         has_all_extrinsics = False
 
             del loaded_rig
 
-            logger.info(f"[Coordinator] Loaded calibration from {file_path}")
+            self._anchor_cam = anchor_name
+            logger.info(f"[Coordinator] Loaded calibration from {file_path} (anchor: {anchor_name})")
 
             # Decide on Stage Switch
             if has_all_extrinsics and len(self._rig) > 1:
@@ -143,21 +126,20 @@ class CalibrationCoordinator(QObject):
             else:
                 self.set_stage(0)
 
-            # Notify everyone
             self.broadcast_parameters_loaded.emit()
 
-            # If we are in extrinsics mode, the Multiview worker must reset
+            if anchor_name:
+                self.broadcast_anchor_camera_changed.emit(anchor_name)  # syncs the seed-camera dropdown too
+
             if self._current_stage == 1:
-                self.broadcast_reset.emit()
+                self.broadcast_reset.emit()  # Multiview worker's buffered samples no longer apply
 
         except Exception as e:
             logger.error(f"[Coordinator] Failed to load calibration: {e}")
 
     @Slot(str)
     def save_calibration(self, file_path: str):
-        """
-        Save the current CameraRig configuration to a TOML file.
-        """
+        """Save the current CameraRig configuration to a TOML file."""
         try:
             self._rig.save(file_path)
             logger.info(f"[Coordinator] Saved calibration to {file_path}")

@@ -10,6 +10,7 @@ from PySide6.QtCore import QObject, QTimer, Signal, Slot
 from lucida import CameraRig
 from lucida.calibration import MultiviewCalibrationTool, CharucoBoard, ChessBoard
 from lucida.geometry import transform_points
+from mokap.gui.style import BOARD_HISTORY_LEN
 from mokap.gui.workers import IndexedDetection
 
 logger = logging.getLogger(__name__)
@@ -36,9 +37,11 @@ class MultiviewWorker(QObject):
 
     # UI refresh signals
     scene_updated = Signal(dict)  # 3D scene data for OpenGL view
+    board_history_updated = Signal(dict)  # {cam_name: [(4, 2) array, ...]} oldest -> newest
     coverage_updated = Signal()  # Sample count changed
     refinement_complete = Signal(bool)  # BA finished (success/failure)
     anchor_rebased = Signal(str)
+    rig_transformed = Signal()  # World frame moved (rebase/refine), viewport should re-center
 
     # Stage management
     stage_changed = Signal(int)
@@ -59,14 +62,13 @@ class MultiviewWorker(QObject):
         self._min_samples = min_samples
         self._max_samples = max_samples
 
-        # Tool is created when entering Extrinsics stage    # TODO: Should be destroyed when leaving extrinsics stage?
+        # Tool is created when entering Extrinsics stage, destroyed on leaving it
         self._tool: Optional[MultiviewCalibrationTool] = None
 
-        # Worker state
         self._paused = False
         self._current_stage = 0
 
-        # Store latest detections for visualization (per camera)
+        # Store latest detections for UI (per camera)
         self._latest_detections: Dict[str, Optional['IndexedDetection']] = {
             cam.name: None for cam in self._rig
         }
@@ -84,7 +86,7 @@ class MultiviewWorker(QObject):
         self._scene_timer.timeout.connect(self._compute_3d_scene)
         self._scene_timer.start()
 
-    # ──────────────────────────────── Internal helpers ────────────────────────────────
+    # Internal helpers
 
     def _create_tool(self):
         logger.info("[Multiview] Creating MultiviewCalibrationTool...")
@@ -96,7 +98,7 @@ class MultiviewWorker(QObject):
             max_samples=self._max_samples,
         )
 
-    # ────────────────────────────────  3D scene computation ────────────────────────────────
+    # 3D scene computation
 
     def _compute_3d_scene(self):
         """Compute 3D scene data for the OpenGL visualisation."""
@@ -111,8 +113,7 @@ class MultiviewWorker(QObject):
             C = len(self._rig)
             cam_centers = self._rig.centers
             ready_mask = [cam.extrinsics.is_set for cam in self._rig]
-            # Check if we have a logical anchor cam (which might have changed during BA)
-            anchor = self._rig.anchor_camera
+            anchor = self._rig.anchor_camera  # may have changed during BA
 
         if anchor:
             anchor_idx = self._rig.get_index(anchor)
@@ -139,15 +140,18 @@ class MultiviewWorker(QObject):
             optical_axes_3d[i, 0] = center
             optical_axes_3d[i, 1] = center + directions[4] * axis_length
 
-        # Board position depends on stage
         if self._current_stage == 0:
             board_3d = self._board.object_points
-        elif self._tool is not None and self._tool.current_object_pose is not None:
-            board_3d = transform_points(self._board.object_points, self._tool.current_object_pose)
         else:
             board_3d = None
 
         detections_3d = self._get_detections(board_3d) if board_3d is not None else [np.zeros((0, 3))] * C
+
+        try:
+            board_history_3d, board_history_2d = self._compute_board_history()
+        except Exception:
+            logger.exception("[Multiview] board_history computation failed")
+            board_history_3d, board_history_2d = [], {cam.name: [] for cam in self._rig}
 
         scene_data = {
             'ready_mask': ready_mask,
@@ -156,8 +160,40 @@ class MultiviewWorker(QObject):
             'optical_axes_3d': self._to_gl(optical_axes_3d),
             'board_3d': self._to_gl(board_3d),
             'detections_3d': [self._to_gl(d) for d in detections_3d],
+            'board_history_3d': [self._to_gl(w) for w in board_history_3d],
         }
         self.scene_updated.emit(scene_data)
+        self.board_history_updated.emit(board_history_2d)
+
+    def _compute_board_history(self):
+        """Last few consensus board poses (oldest -> newest) as world corners + per-camera 2D reprojections."""
+
+        board_history_3d: List[np.ndarray] = []
+        board_history_2d: Dict[str, List[np.ndarray]] = {cam.name: [] for cam in self._rig}
+
+        if self._current_stage == 0 or self._tool is None:
+            return board_history_3d, board_history_2d
+
+        poses = self._tool.object_poses
+        if poses is None:
+            return board_history_3d, board_history_2d
+
+        corners_local = self._board.corner_points
+        recent_poses = poses[-BOARD_HISTORY_LEN:]  # oldest -> newest
+
+        with self._rig.locked():
+            cams = list(self._rig)
+
+        for pose in recent_poses:
+            world_corners = np.asarray(transform_points(corners_local, pose))
+            board_history_3d.append(world_corners)
+
+            for cam in cams:
+                if not cam.extrinsics.is_set:
+                    continue
+                board_history_2d[cam.name].append(np.asarray(cam.project(world_corners)))
+
+        return board_history_3d, board_history_2d
 
     def _to_gl(self, points: Optional[np.ndarray]) -> Optional[np.ndarray]:
         """Convert to OpenGL coordinates (rotate 180° around X) using Matrix."""
@@ -166,7 +202,7 @@ class MultiviewWorker(QObject):
 
         return points @ self._T_disp
 
-    # ──────────────────────────────── Handle detections ────────────────────────────────
+    # Handle detections
 
     def _get_detections(self, board_3d: np.ndarray) -> List[np.ndarray]:
         """Get 3D detection positions when board is at origin."""
@@ -179,8 +215,7 @@ class MultiviewWorker(QObject):
             det = self._latest_detections.get(cam.name)
 
             if det is not None and det.valid:
-                # Detection IDs map directly to board points
-                ids = det.detected_ids
+                ids = det.detected_ids  # map directly to board points
                 if len(ids) > 0:
                     detections.append(board_3d[ids])
                 else:
@@ -192,16 +227,14 @@ class MultiviewWorker(QObject):
 
     @Slot(str, object)
     def on_detection(self, camera_name: str, result: 'IndexedDetection'):
-        """
-        Receive detection from a DetectorThread.
-        """
+        """Receive a detection from a DetectorThread."""
+
         if self._paused:
             return
 
-        # Store for visualisation
+        # Store for UI
         self._latest_detections[camera_name] = result if result.valid else None
 
-        # In Extrinsics Stage, register with the calibration tool
         if self._current_stage > 0 and self._tool is not None and result.valid:
             cam_idx = self._rig.get_index(camera_name)
 
@@ -216,7 +249,7 @@ class MultiviewWorker(QObject):
 
         self.finished.emit()
 
-    # ──────────────────────────────── State management ────────────────────────────────
+    # State management
 
     def set_paused(self, paused: bool):
         self._paused = paused
@@ -230,11 +263,9 @@ class MultiviewWorker(QObject):
         logger.info(f"[Multiview] Stage transition: {self._current_stage} -> {stage}")
 
         if stage == 0:
-            # Going back to Intrinsics stage: full reset
-            self.reset()
             self._tool = None
+            self._latest_detections = {cam.name: None for cam in self._rig}
         else:
-            # Entering Extrinsics stage: create the tool
             self._create_tool()
 
         self._current_stage = stage
@@ -242,23 +273,21 @@ class MultiviewWorker(QObject):
 
     @Slot()
     def reset(self):
-        """Full reset of worker state."""
+        """Clear buffered detections and stale sample/pose history, without changing stage."""
         logger.debug("[Multiview] Resetting worker...")
 
-        self._tool = None
         self._latest_detections = {cam.name: None for cam in self._rig}
-        self._current_stage = 0
+        if self._tool is not None:
+            self._create_tool()  # fresh tool: discards stale samples/poses, keeps the stage
 
         self.coverage_updated.emit()
 
     @Slot()
-    def refresh_from_rig(self):
-        """
-        Called when the CameraRig has been updated externally.
-        """
+    def resync(self):
+        """Reflect a CameraRig that was updated externally (e.g. loaded from file)."""
         self._compute_3d_scene()
 
-    # ────────────────────────────────  Manual controls ────────────────────────────────
+    # Manual controls
 
     # TODO: Should have clear_samples
 
@@ -286,12 +315,13 @@ class MultiviewWorker(QObject):
         self.blocking.emit(False)
 
         if success:
-            # Look up which camera Lucida decided was the best anchor
-            best_anchor = self._rig.metadata.get('refinement_anchor')
             logger.info("[Multiview] Bundle Adjustment successful.")
 
-            # Notify the UI to refresh
+            # Notify for UI refresh
             self.refinement_complete.emit(True)
+            self.rig_transformed.emit()
+
+            best_anchor = self._rig.metadata.get('refinement_anchor')  # Lucida may have picked a new one
 
             if best_anchor:
                 self.anchor_rebased.emit(best_anchor)
@@ -299,24 +329,16 @@ class MultiviewWorker(QObject):
             logger.error("[Multiview] Bundle Adjustment failed.")
             self.refinement_complete.emit(False)
 
-    # ──────────────────────────────── Configuration ────────────────────────────────
+    # Configuration
 
     # TODO: Should probably have set_auto_sample and set_auto_compute?
 
     @Slot(object)
-    def configure_new_board(self, board: Union['ChessBoard', 'CharucoBoard']):
-        """Handle board parameter changes."""
+    def update_board(self, board: Union['ChessBoard', 'CharucoBoard']):
+        """Swap the calibration board: old samples/detections reference the old board's points."""
         logger.debug("[Multiview] Board changed, resetting...")
-
         self._board = board
-
-        # Reset tool if it exists
-        if self._tool is not None:
-            self._tool = None
-            if self._current_stage > 0:
-                self._create_tool()
-
-        self.coverage_updated.emit()
+        self.reset()
 
     @Slot(str)
     def set_anchor_camera(self, camera_name: str):
@@ -324,21 +346,19 @@ class MultiviewWorker(QObject):
         try:
             self._anchor_cam = camera_name
 
-            # If the tool exists, let it handle the rig update so it can preserve samples
             if self._tool is not None:
-                self._tool.rebase_to_anchor(camera_name)
+                self._tool.rebase_to_anchor(camera_name)  # preserves samples
             else:
-                # Fallback if no tool exists
                 self._rig.set_origin(camera_name)
                 logger.info(f"[Multiview] Anchor camera set to: {camera_name}")
 
-            # Force scene update
             self._compute_3d_scene()
+            self.rig_transformed.emit()
 
         except KeyError:
             logger.error(f"[Multiview] Unknown camera: {camera_name}")
 
-    # ──────────────────────────────── Properties ────────────────────────────────
+    # Properties
 
     @property
     def name(self):

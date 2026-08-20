@@ -1,15 +1,3 @@
-"""
-Stateless Detector Threads
-
-These threads handle the CPU-intensive detection work and pass results
-back to the main calibration workers via signals.
-
-Key design:
-- Detectors are stateless (per Lucida's design)
-- Each camera gets its own detector thread
-- Detection results are emitted as signals, not stored
-- The calibration tool/worker decides what to do with detections
-"""
 import logging
 from typing import Union
 import numpy as np
@@ -19,20 +7,15 @@ from lucida import CameraModel
 from lucida.calibration import CharucoBoard, ChessBoard, CharucoDetector, ChessboardDetector
 from mokap.gui.workers import IndexedDetection
 
+
 logger = logging.getLogger(__name__)
 
 
 class DetectorWorker(QObject):
-    """
-    Stateless detector that runs in a separate thread.
-    Receives frames, runs detection, emits results.
-    """
+    """Stateless detector running in its own thread: receives frames, runs detection, emits results."""
 
-    # Emitted when detection is complete (success or failure)
-    detection_ready = Signal(object)  # DetectionResult
-    
-    # Emitted when frame processing is done (for synchronisation)
-    finished = Signal()
+    detection_ready = Signal(object)  # IndexedDetection
+    finished = Signal()  # frame processing done (for synchronisation)
 
     def __init__(
             self,
@@ -40,40 +23,33 @@ class DetectorWorker(QObject):
             calibration_board: Union['ChessBoard', 'CharucoBoard'],
     ):
         super().__init__()
-        
+
         self._camera = camera
         self._board = calibration_board
-
-        # Create the appropriate detector
-        if type(calibration_board) is CharucoBoard:
-            self._detector = CharucoDetector(calibration_board)
-
-        elif type(calibration_board) is ChessBoard:
-            self._detector = ChessboardDetector(calibration_board)
-
-        else:
-            raise TypeError(f"Unsupported board type: {type(calibration_board)}")
-        
+        self._detector = self._make_detector(calibration_board)
         self._paused = False
 
     @property
     def name(self) -> str:
         return f"detector_{self._camera.name}"
 
-    @property 
-    def camera_name(self) -> str:
-        return self._camera.name
+    @staticmethod
+    def _make_detector(board: Union['ChessBoard', 'CharucoBoard']):
+        if type(board) is CharucoBoard:
+            return CharucoDetector(board)
+        elif type(board) is ChessBoard:
+            return ChessboardDetector(board)
+        else:
+            raise TypeError(f"Unsupported board type: {type(board)}")
 
     @Slot(np.ndarray, int)
     def handle_frame(self, frame: ArrayLike, frame_idx: int):
-        """
-        Process a frame and emit detection results.
-        """
+        """Process a frame and emit detection results."""
         if self._paused:
             self.finished.emit()
             return
         
-        # Run detection (the K, D and refine_markers args are ignored by the detector if it's a Chessboard)
+        # Run detection (K, D and refine_markers args are ignored by the detector if it's a Chessboard)
         detection = self._detector.detect(
             frame,
             K=self._camera.K,
@@ -82,7 +58,6 @@ class DetectorWorker(QObject):
             refine_points=True,
         )
 
-        # Package result
         result = IndexedDetection(
             image_points=detection.image_points,
             valid=detection.valid,
@@ -93,19 +68,10 @@ class DetectorWorker(QObject):
         self.finished.emit()
 
     @Slot(object)
-    def configure_new_board(self, board: Union['ChessBoard', 'CharucoBoard']):
-        """Update the calibration board (recreates detector)."""
+    def update_board(self, board: Union['ChessBoard', 'CharucoBoard']):
+        """Swap the calibration board (recreates the detector)."""
         self._board = board
-        
-        if type(self._board) is CharucoBoard:
-            self._detector = CharucoDetector(board)
-
-        elif type(self._board) is ChessBoard:
-            self._detector = ChessboardDetector(board)
-
-        else:
-            raise TypeError(f"Unsupported board type: {type(self._board)}")
-        
+        self._detector = self._make_detector(board)
         logger.debug(f"[{self.name}] Detector reconfigured for new board.")
 
     def set_paused(self, paused: bool):

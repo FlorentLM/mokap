@@ -13,11 +13,6 @@ TASKBAR_H = 48
 TOPBAR_H = 23
 SPACING = 5
 
-INFO_PANEL_MINSIZE_H = 200
-VIDEO_PANEL_MINSIZE_H = 50
-WINDOW_MIN_W = 630
-
-
 MAX_PLOT_WIDTH = 50
 
 
@@ -27,40 +22,31 @@ cwd = Path(__file__).parent
 
 icon_capture = str(cwd / 'icons' / 'capture.png')
 icon_capture_bw = str(cwd / 'icons' / 'capture_bw.png')
-icon_snapshot = str(cwd / 'icons' / 'snapshot.png')
 icon_snapshot_bw = str(cwd / 'icons' / 'snapshot_bw.png')
 icon_rec_on = str(cwd / 'icons' / 'rec.png')
 icon_rec_bw = str(cwd / 'icons' / 'rec_bw.png')
-icon_move_bw = str(cwd / 'icons' / 'move.png')  # TODO make an icon - this is a temp one
 
 # Colours
 col_white = "#ffffff"
-col_white_rgb = hex_to_rgb(col_white)
 col_black = "#000000"
-col_black_rgb = hex_to_rgb(col_black)
-col_lightgray = "#e3e3e3"
-col_lightgray_rgb = hex_to_rgb(col_lightgray)
-col_midgray = "#c0c0c0"
-col_midgray_rgb = hex_to_rgb(col_midgray)
 col_darkgray = "#515151"
-col_darkgray_rgb = hex_to_rgb(col_darkgray)
 col_red = "#FF3C3C"
-col_red_rgb = hex_to_rgb(col_red)
-col_darkred = "#bc2020"
-col_darkred_rgb = hex_to_rgb(col_darkred)
 col_orange = "#FF9B32"
-col_orange_rgb = hex_to_rgb(col_orange)
-col_darkorange = "#cb782d"
-col_darkorange_rgb = hex_to_rgb(col_darkorange)
 col_yellow = "#FFEB1E"
-col_yellow_rgb = hex_to_rgb(col_yellow)
-col_yelgreen = "#A5EB14"
-col_yelgreen_rgb = hex_to_rgb(col_yelgreen)
 col_green = "#00E655"
-col_green_rgb = hex_to_rgb(col_green)
 col_darkgreen = "#39bd50"
-col_darkgreen_rgb = hex_to_rgb(col_green)
-col_blue = "#5ac3f5"
-col_blue_rgb = hex_to_rgb(col_blue)
 col_purple = "#c887ff"
 col_purple_rgb = hex_to_rgb(col_purple)
+
+# Multiview extrinsics: number of past consensus board detections shown as outlines
+BOARD_HISTORY_LEN = 5
+
+
+def board_history_colors(n: int = BOARD_HISTORY_LEN, base_rgb=col_purple_rgb):
+    """
+    Alpha gradient (r, g, b, a) tuples, oldest (dim) -> newest (bright), for the
+    per-frame board-outline history overlay in the 3D view and per-camera views.
+    """
+    if n <= 0:
+        return []
+    return [(*base_rgb, int(60 + 195 * (i + 1) / n)) for i in range(n)]

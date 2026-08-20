@@ -12,6 +12,7 @@ from lucida import CameraModel
 from lucida.calibration import MonocularCalibrationTool, CharucoBoard, ChessBoard
 from mokap.gui.workers import IndexedDetection
 
+
 logger = logging.getLogger(__name__)
 
 
@@ -50,8 +51,7 @@ class MonocularWorker(QObject):
 
         self._camera_model = camera_model
         self._board = calibration_board
-        
-        # Create the calibration tool
+
         self._tool = MonocularCalibrationTool(
             camera=self._camera_model,
             calibration_board=self._board,
@@ -59,23 +59,19 @@ class MonocularWorker(QObject):
             max_samples=max_samples
         )
 
-        # Worker state
         self._paused = False
         self._current_stage = 0
-
-        # Store latest detection for UI access
         self._latest_detection: Optional['IndexedDetection'] = None
 
-        # Policy settings (TODO: make configurable from GUI)
+        # TODO: make configurable from GUI
         self._auto_sample = True
         self._auto_compute = True
         self._coverage_threshold = 75.0
         self._area_threshold = 0.1
-        
-        # Flag to avoid looping over calibration failures
-        self._last_calib_failed = False
 
-    # ──────────────────────────────── Handle detections ────────────────────────────────
+        self._last_calib_failed = False  # avoids retrying the same rejected calibration every frame
+
+    # Handle detections
 
     @property
     def latest_detection(self) -> Optional['IndexedDetection']:
@@ -95,13 +91,17 @@ class MonocularWorker(QObject):
         # Store for UI access
         self._latest_detection = result
 
+        if self._current_stage != 0:
+            self.detection_updated.emit()
+            self.finished.emit()
+            return
+
         if result.valid:
-            # Register with calibration tool
             accepted = self._tool.register_detection(
                 result.image_points,
                 min_area=self._area_threshold if self._auto_sample else -1
             )
-            
+
             self.detection_updated.emit()
 
             if accepted:
@@ -109,13 +109,11 @@ class MonocularWorker(QObject):
                 self.coverage_updated.emit()
 
             # Intrinsics calibration
-            if self._current_stage == 0 and self._auto_compute and not self._last_calib_failed:
-
+            if self._auto_compute and not self._last_calib_failed:
                 if (self._tool.current_coverage >= self._coverage_threshold and
                         self._tool.sample_count >= self._tool._min_samples):
                     self._compute_intrinsics()
 
-            # Pose estimation (all stages)
             if self._tool.estimate_pose():
                 self.pose_updated.emit()
 
@@ -129,11 +127,9 @@ class MonocularWorker(QObject):
         """Run intrinsics computation with UI blocking."""
 
         self.blocking.emit(True)
-        
         success = self._tool.compute_intrinsics(keep_samples=False)
-        
         self.blocking.emit(False)
-        
+
         self._last_calib_failed = not success
         
         if success:
@@ -142,7 +138,7 @@ class MonocularWorker(QObject):
         else:
             logger.debug(f"[{self.name}] Intrinsics computation failed.")
 
-    # ────────────────────────────────  Manual controls ────────────────────────────────
+    # Manual controls
 
     @Slot()
     def add_sample(self):
@@ -174,7 +170,7 @@ class MonocularWorker(QObject):
         self.intrinsics_updated.emit()
         self.coverage_updated.emit()
 
-    # ────────────────────────────────  Configuration ────────────────────────────────
+    # Configuration
 
     @Slot(bool)
     def set_auto_sample(self, enabled: bool):
@@ -185,10 +181,11 @@ class MonocularWorker(QObject):
         self._auto_compute = enabled
 
     @Slot(object)
-    def configure_new_board(self, board: Union['ChessBoard', 'CharucoBoard']):
-        """Handle board parameter changes: recreate the tool."""
+    def update_board(self, board: Union['ChessBoard', 'CharucoBoard']):
+        """Swap the calibration board and recreate the tool for it."""
+
         logger.debug(f"[{self.name}] Board changed, recreating tool.")
-        
+
         self._board = board
         self._tool = MonocularCalibrationTool(
             camera=self._camera_model,
@@ -201,7 +198,7 @@ class MonocularWorker(QObject):
         self.coverage_updated.emit()
         self.intrinsics_updated.emit()
 
-    # ────────────────────────────────  State management ────────────────────────────────
+    # State management
 
     def set_paused(self, paused: bool):
         self._paused = paused
@@ -210,10 +207,10 @@ class MonocularWorker(QObject):
     def set_stage(self, stage: int):
         if stage == self._current_stage:
             return
-            
+
         self._current_stage = stage
         self._tool.clear_samples()
-        
+
         logger.debug(f"[{self.name}] Stage changed to {stage}")
         self.stage_changed.emit(stage)
         self.coverage_updated.emit()
@@ -225,28 +222,24 @@ class MonocularWorker(QObject):
         self._latest_detection = None
         self._tool.clear_samples()
         self._tool.clear_intrinsics()
-        
+
         self.intrinsics_updated.emit()
         self.coverage_updated.emit()
 
     @Slot()
-    def refresh_from_rig(self):
-        """
-        Called when the CameraRig has been updated externally.
-        """
-
-        # Disable automation so we don't overwrite the loaded data
-        self._auto_sample = False
+    def resync(self):
+        """Reflect intrinsics that were updated externally (e.g. loaded from file)."""
+        self._auto_sample = False  # don't let auto-collection overwrite what was just loaded
         self._auto_compute = False
 
-        # Notify UI that intrinsics changed (updates plots)
+        # Notify UI to updates plots
         self.intrinsics_updated.emit()
 
         # Notify UI to update coverage (if samples exist)
         if self._tool.sample_count > 0:
             self.coverage_updated.emit()
 
-    # ────────────────────────────────  Save / load ────────────────────────────────
+    # Save / load
 
     @Slot(str)
     def load_intrinsics(self, file_path: str):
@@ -260,7 +253,7 @@ class MonocularWorker(QObject):
                 self._camera_model.intrinsics.rms = loaded_cam.intrinsics.rms
                 self._camera_model.intrinsics.stats = loaded_cam.intrinsics.stats.copy()
 
-            self.refresh_from_rig()
+            self.resync()
 
         except Exception as e:
             logger.error(f"[{self.name}] Failed to load intrinsics: {e}")
@@ -275,7 +268,7 @@ class MonocularWorker(QObject):
             logger.error(f"[{self.name}] Failed to save intrinsics: {e}")
             self.error.emit(e)
 
-    # ────────────────────────────────  Properties ────────────────────────────────
+    # Properties
 
     @property
     def name(self):
