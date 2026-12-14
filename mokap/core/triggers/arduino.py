@@ -25,6 +25,10 @@ class ArduinoTrigger(AbstractTrigger):
         else:
             raise EnvironmentError(f"Missing required config (did you define the Arduino trigger in the config file?")
 
+        if not self.port:
+            raise EnvironmentError("No serial port defined for the Arduino trigger. "
+                                   "Add e.g. 'port: COM5' to the trigger section of the config file.")
+
         logger.debug(f'Arduino trigger using GPIO pin {self.pin} on port {self.port} with baud rate {self.baud_rate}.')
 
         self._connect()
@@ -131,6 +135,8 @@ if __name__ == '__main__':
                 trigger.start(frequency=freq)
                 time.sleep(secs)
                 print("Stopping trigger...")
+            else:
+                print("Could not connect to the trigger.")
 
         print("\nTest complete. Trigger should be stopped and disconnected.")
 
