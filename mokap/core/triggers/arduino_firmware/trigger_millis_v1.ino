@@ -1,7 +1,7 @@
 // Trigger firmware with full-range frequency and duty cycle support via millis()
 
 const long SERIAL_BAUD_RATE = 115200;
-const String FIRMWARE_ID = "PWM_TRIGGER_MILLIS_V1.0";
+const String FIRMWARE_ID = "PWM_TRIGGER_MILLIS_V1.1";
 const int MAX_PINS = 20;
 
 // Global state vars
@@ -11,6 +11,9 @@ unsigned long periodMillis[MAX_PINS];
 unsigned long highTimeMillis[MAX_PINS];
 unsigned long previousMillis[MAX_PINS];
 
+int ledSourcePin = -1;
+const String LED_PIN_WARNING = "OK WARNING: trigger pin is the built-in LED pin, LED skipped";
+
 void setup() {
   Serial.begin(SERIAL_BAUD_RATE);
   // Initialize all pins to inactive state
@@ -18,6 +21,11 @@ void setup() {
     isPinActive[i] = false;
     pinState[i] = LOW;
   }
+
+#ifdef LED_BUILTIN
+  pinMode(LED_BUILTIN, OUTPUT);
+  digitalWrite(LED_BUILTIN, LOW);
+#endif
 }
 
 void loop() {
@@ -50,6 +58,11 @@ void updatePinStates() {
         previousMillis[pin] = currentMillis;
         pinState[pin] = !pinState[pin];
         digitalWrite(pin, pinState[pin]);
+#ifdef LED_BUILTIN
+        if (pin == ledSourcePin) {
+          digitalWrite(LED_BUILTIN, pinState[pin]);
+        }
+#endif
       }
     }
   }
@@ -85,7 +98,18 @@ void processCommand(String cmd) {
         pinMode(pin, OUTPUT);
         digitalWrite(pin, HIGH);
 
+#ifdef LED_BUILTIN
+        if (pin == LED_BUILTIN) {
+          ledSourcePin = -1;
+          Serial.println(LED_PIN_WARNING);
+        } else {
+          ledSourcePin = pin;
+          digitalWrite(LED_BUILTIN, HIGH);
+          Serial.println("OK");
+        }
+#else
         Serial.println("OK");
+#endif
       } else {
         Serial.println("ERROR: Invalid parameters for START command.");
       }
@@ -105,6 +129,12 @@ void processCommand(String cmd) {
         isPinActive[pin] = false;
         pinMode(pin, OUTPUT);
         digitalWrite(pin, LOW);
+#ifdef LED_BUILTIN
+        if (pin == ledSourcePin) {
+          digitalWrite(LED_BUILTIN, LOW);
+          ledSourcePin = -1;
+        }
+#endif
         Serial.println("OK");
       } else {
         Serial.println("ERROR: Invalid pin for STOP command.");

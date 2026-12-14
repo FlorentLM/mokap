@@ -77,7 +77,10 @@ class ArduinoTrigger(AbstractTrigger):
         try:
             self.ser.write(f'{command}\n'.encode())
             response = self.ser.readline().decode().strip()
-            if response == 'OK':
+            if response.startswith('OK'):
+                extra = response[2:].strip()
+                if extra:
+                    logger.warning(f'Arduino: {extra}')
                 return True
             else:
                 logger.error(f'Arduino command "{command}" failed. Response: "{response}"')
@@ -131,9 +134,11 @@ if __name__ == '__main__':
     try:
         with ArduinoTrigger() as trigger:
             if trigger.connected:
-                print(f"Starting trigger for {secs} seconds...")
+
+                print(f"Starting trigger at {freq} Hz for {secs} seconds...")
                 trigger.start(frequency=freq)
                 time.sleep(secs)
+
                 print("Stopping trigger...")
             else:
                 print("Could not connect to the trigger.")
