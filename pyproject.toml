@@ -25,7 +25,8 @@ dependencies = [
     "jax>=0.6.1",
     "pyserial>=3.5",
     "polars>=1.31.0",
-    "pywin32"
+    "pywin32",
+    "pyarrow>=25.0.1",
 ]
 [tool.setuptools]
 py-modules = ['mokap']

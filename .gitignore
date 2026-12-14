@@ -14,6 +14,8 @@ uv.lock
 # Mokap files
 .env
 config.yaml
+board.toml
+camera_rig.toml
 
 # IDE
 .idea

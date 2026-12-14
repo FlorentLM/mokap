@@ -21,11 +21,11 @@ class ArduinoTrigger(AbstractTrigger):
         if self._config.get('type', '') == 'arduino':
             self.port = self._config.get('port')
             self.baud_rate = self._config.get('baudrate', 115200)
-            self.gpio_pin = self._config.get('gpio_pin', 11)
+            self.pin = self._config.get('pin', 11)
         else:
             raise EnvironmentError(f"Missing required config (did you define the Arduino trigger in the config file?")
 
-        logger.debug(f'Arduino trigger using GPIO pin {self.gpio_pin} on port {self.port} with baud rate {self.baud_rate}.')
+        logger.debug(f'Arduino trigger using GPIO pin {self.pin} on port {self.port} with baud rate {self.baud_rate}.')
 
         self._connect()
 
@@ -94,16 +94,16 @@ class ArduinoTrigger(AbstractTrigger):
                          f'        You requested {frequency} Hz. You should use flash the `trigger_millis_v1.ino` file.')
             return
 
-        command = f"START {self.gpio_pin} {frequency} {duty_cycle_percent}"
+        command = f"START {self.pin} {frequency} {duty_cycle_percent}"
 
         if self._send_command(command):
-            logger.info(f"Trigger started at {frequency} Hz with 50% duty cycle.")
+            logger.info(f"Trigger started at {frequency} Hz with {duty_cycle_percent}% duty cycle.")
 
     def stop(self) -> None:
         if not self.connected:
             return
 
-        command = f'STOP {self.gpio_pin}'
+        command = f'STOP {self.pin}'
         if self._send_command(command):
             logger.info('Trigger stopped.')
 
@@ -135,6 +135,6 @@ if __name__ == '__main__':
         print("\nTest complete. Trigger should be stopped and disconnected.")
 
     except EnvironmentError as e:
-        print(f"\nConfiguration Error: Please check your .env file. Details: {e}")
+        print(f"\nConfiguration Error: Please check your config file. Details: {e}")
     except Exception as e:
         print(f"\nAn unexpected error occurred during the test: {e}")

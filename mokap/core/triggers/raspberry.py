@@ -44,11 +44,11 @@ class RaspberryTrigger(AbstractTrigger):
         self.password = os.getenv('TRIGGER_PASS')
 
         if self._config.get('type', '') == 'raspberry':
-            self.gpio_pin = self._config.get('gpio_pin', 18)
+            self.pin = self._config.get('pin', 18)
         else:
             raise EnvironmentError('Missing required config (did you define the Raspberry Pi trigger in the config file?)')
 
-        logger.debug(f'Raspberry trigger at {self.user}@{self.host}, using GPIO pin {self.gpio_pin}.')
+        logger.debug(f'Raspberry trigger at {self.user}@{self.host}, using GPIO pin {self.pin}.')
 
         self._connect()
 
@@ -83,10 +83,10 @@ class RaspberryTrigger(AbstractTrigger):
 
             if self._supports_sysfs:
                 logger.info(f'Detected {model_info}. Configuring for Sysfs Hardware PWM.')
-                if self.gpio_pin not in self.PWM_CHANNEL_MAP:
-                    raise ValueError(f'GPIO {self.gpio_pin} does not support hardware PWM on Pi 5. '
+                if self.pin not in self.PWM_CHANNEL_MAP:
+                    raise ValueError(f'GPIO {self.pin} does not support hardware PWM on Pi 5. '
                                      f'Supported pins: {list(self.PWM_CHANNEL_MAP.keys())}')
-                self.pwm_channel = self.PWM_CHANNEL_MAP[self.gpio_pin]
+                self.pwm_channel = self.PWM_CHANNEL_MAP[self.pin]
             else:
                 logger.info(f"Detected {model_info}. Configuring for legacy 'pigpio'.")
 
@@ -133,7 +133,7 @@ class RaspberryTrigger(AbstractTrigger):
         """Hardware PWM implementation using pigpio (for Pi 4 and below)."""
 
         duty_cycle_value = int(duty_cycle_percent * 10000)
-        command = f'pigs hp {self.gpio_pin} {int(frequency)} {duty_cycle_value}'
+        command = f'pigs hp {self.pin} {int(frequency)} {duty_cycle_value}'
 
         try:
             stdin, stdout, stderr = self.client.exec_command(command)
@@ -149,7 +149,7 @@ class RaspberryTrigger(AbstractTrigger):
     def _stop_pigpio(self):
         """Hardware PWM implementation using pigpio (for Pi 4 and below)."""
 
-        command = f'pigs hp {self.gpio_pin} 0 0 && pigs w {self.gpio_pin} 0'
+        command = f'pigs hp {self.pin} 0 0 && pigs w {self.pin} 0'
 
         try:
             stdin, stdout, stderr = self.client.exec_command(command)

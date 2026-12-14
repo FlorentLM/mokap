@@ -22,7 +22,7 @@ class Column:
     description: str = ""
 
     @property
-    def polars_dtype(self) -> pl.DataTypeClass:
+    def polars_dtype(self) -> type[pl.DataType]:
         match self.dtype:
             case "Int32": return pl.Int32
             case "Int64": return pl.Int64
