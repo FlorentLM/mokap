@@ -31,8 +31,8 @@ trigger:
 #trigger:
 #  type: arduino
 #  port: COM5        # 'COMX' on Windows, '/dev/ttyUSBX' on Linux, '/dev/cu.usbserial-XXXX' on macOS
-#  pin: 11           # The GPIO pin you connect your cameras to. Usually 3 or 11 on Arduino
-#  baudrate: 115200  # Optional. If you use one of the two firmwares provided with Mokap, you should not change this
+#  pin: 9            # The pin you connect your cameras to. 9 or 10 on Uno/Nano (exact hardware timing)
+#  baudrate: 115200  # Optional. If you use the firmware provided with Mokap, you should not change this
 
 ## or a USB-to-TTL adapter (this is less accurate though)
 #trigger:

@@ -174,8 +174,8 @@ trigger:
 #trigger:
 #  type: arduino
 #  port: COM5        # 'COMX' on Windows, '/dev/ttyUSBX' on Linux, '/dev/cu.usbserial-XXXX' on macOS
-#  pin: 11           # The GPIO pin you connect your cameras to. Usually 3 or 11 on Arduino
-#  baudrate: 115200  # Optional. If you use one of the two firmwares provided with Mokap, you should not change this
+#  pin: 9            # The pin you connect your cameras to. 9 or 10 on Uno/Nano (exact hardware timing)
+#  baudrate: 115200  # Optional. If you use the firmware provided with Mokap, you should not change this
 
 ## or a USB-to-TTL adapter (this is less accurate though)
 #trigger:
@@ -298,13 +298,14 @@ Test by pinging between devices.
 
 #### Arduino
 
-Any Arduino board should be compatible. You just have to flash it with one of the two provided firmwares (located in `mokap/core/triggers/arduino_firmware`).
+Flash the board with the provided firmware, `mokap/core/triggers/arduino_firmware/mokap_trigger/mokap_trigger.ino`
+(open it in the Arduino IDE and click Upload). It supports any frame rate and any duty cycle.
 
-- `trigger_millis_v1.ino`: Good precision, jitter is in the microsecond order. Supports any frequency and any duty cycle.
-- `trigger_tone_v1.ino`: Highest precision, jitter is negligible (nanosecond). Only supports 50% duty rate, and frequencies >= 31 Hz on 16 MHz boards (Arduino Uno for instance).
+On an Arduino Uno, Nano, Pro Mini, Leonardo or Micro, connect the cameras to **pin 9 or 10** (pin 11 or 12 on a Mega 2560)
+and set that pin in the config file.
 
-If you're recording at more than 100 frames per second, then you will _want_ to use the `trigger_tone_v1.ino` firmware.
-If you're recording at less than 31 fps you will **have** to use the `trigger_millis_v1.ino` firmware.
+Any other pin or any other Arduino-compatible board also work, but the pulses are then timed in software:
+the frame rate is right _on average_, but each pulse has a few microseconds of jitter.
 
 #### USB-to-TTL (FTDI)
 
