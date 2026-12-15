@@ -3,7 +3,7 @@ name = "mokap"
 version = "0.9"
 description = "An easy to use but powerful multi-camera acquisition software"
 readme = "README.md"
-requires-python = "==3.10.*"
+requires-python = "==3.11.*"
 dependencies = [
     "numpy",
     "paramiko",
@@ -22,7 +22,7 @@ dependencies = [
     "pyqtgraph",
     "sleap-io>=0.2.0",
     "alive_progress",
-    "jax>=0.6.1",
+    "jax>=0.7",
     "pyserial>=3.5",
     "polars>=1.31.0",
     "pywin32",
