@@ -440,6 +440,10 @@ class FFmpegWriter(FrameWriter):
                 output_pixel_fmt = 'yuv420p' if is_cpu else 'nv12'
             extra_encoder_args = ['-pix_fmt', output_pixel_fmt]
 
+            if is_cpu and input_pixel_fmt.startswith('bayer'):
+                # ffmpeg's direct Bayer to yuv420p gives wrong colours
+                extra_encoder_args = ['-vf', 'format=rgb24'] + extra_encoder_args
+
         command = [str(self.ffmpeg_path), '-hide_banner', '-nostats']
         command += extra_input_args
         command += [
