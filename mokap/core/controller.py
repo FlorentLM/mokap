@@ -431,6 +431,8 @@ class CameraController:
             g.start()
             w.start()
 
+        Thread(target=self._probe_encoders, daemon=True).start()
+
         logger.info(f"Acquisition started with {self.nb_cameras} cameras.")
 
     def stop_acquisition(self):
@@ -898,7 +900,18 @@ class CameraController:
 
         self._finished_saving_events[cam_idx].set()
 
-    def _create_writer(self, cam: AbstractCamera, session_idx: int) -> FrameWriter:
+    def _probe_encoders(self):
+        """Find a working video encoder, in a bg thread."""
+        for cam in self.cameras:
+            save_format = self.config.get('sources', {}).get(cam.name, {}).get('save_format', self.config.get('save_format', 'mp4'))
+
+            if save_format == 'mp4':
+                try:
+                    self._create_writer(cam, 0, probe_only=True)
+                except Exception as e:
+                    logger.error(f"No working video encoder for {cam.name}: {e}")
+
+    def _create_writer(self, cam: AbstractCamera, session_idx: int, probe_only: bool = False) -> FrameWriter:
         """Factory method to instantiate the correct writer based on config."""
 
         # Get the camera-specific config, if it exists
@@ -934,6 +947,7 @@ class CameraController:
                 params=ffmpeg_config.get('params', {}),
                 use_gpu=ffmpeg_config.get('gpu', False),
                 profile=profile_override if profile_override else profile,
+                probe_only=probe_only,
                 **writer_params
             )
         else:
