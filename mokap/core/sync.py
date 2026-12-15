@@ -1,8 +1,11 @@
+import logging
 import math
 from collections import deque
 from statistics import median
 from threading import Lock
 from typing import List, Optional, Sequence
+
+logger = logging.getLogger(__name__)
 
 
 class PulseTracker:
@@ -15,11 +18,11 @@ class PulseTracker:
     Counts *are only comparable between* cameras through arrival times.
     """
 
-    def __init__(self, history: int = 31):
+    def __init__(self, history: int = 1000):
         self._lock = Lock()
 
-        self._arrivals = deque(maxlen=history)          # (pulse count, arrival time in ns)
-        self._ticks_per_pulse = deque(maxlen=history)   # Whatever unit the camera's clock is
+        self._arrivals = deque(maxlen=history)     # (pulse count, arrival time in ns)
+        self._ticks_per_pulse = deque(maxlen=31)   # Whatever unit the camera's clock is
 
         self._count = 0
 
@@ -91,7 +94,16 @@ def common_pulse(trackers: Sequence[PulseTracker], period_ns: float, now_ns: int
     angles = [2 * math.pi * (o % period_ns) / period_ns for o in origins]
     phase = math.atan2(sum(map(math.sin, angles)), sum(map(math.cos, angles))) / (2 * math.pi) * period_ns
 
-    earliest = now_ns + max(2 * period_ns, 20e6)     # Far enough ahead from any grabber
+    earliest = now_ns + max(2 * period_ns, 20e6)    # A camera half a period away could belong to previous / next pulse
+    spread = max(abs((o - phase + period_ns / 2) % period_ns - period_ns / 2) for o in origins) / period_ns
+
+    if spread > 0.3:
+        logger.warning(
+            "Frames do not arrive at the same time from all cameras (is the computer too busy?). "
+            "This recording may be misaligned."
+        )
+
+    # Far enough ahead from any grabber
     pulse_time = phase + math.ceil((earliest - phase) / period_ns) * period_ns
 
     return [round((pulse_time - o) / period_ns) for o in origins]
