@@ -277,14 +277,25 @@ class FFmpegWriter(FrameWriter):
         last_error = 'No candidate encoder profiles available'
 
         for param_key in candidates:
-            command = self._build_ffmpeg_command(
-                filepath=filepath,
-                param_key=param_key,
-                encoder_params_str=params[param_key],
-                input_pixel_fmt=input_pixel_fmt,
-                high_bitdepth=high_bitdepth,
-            )
-            error = self._probe_command(command)
+
+            # With several GPU, order can change
+            errors = []
+            for gpu in range(4 if 'vulkan' in param_key else 1):
+                command = self._build_ffmpeg_command(
+                    filepath=filepath,
+                    param_key=param_key,
+                    encoder_params_str=params[param_key],
+                    input_pixel_fmt=input_pixel_fmt,
+                    high_bitdepth=high_bitdepth,
+                    vulkan_gpu=gpu,
+                )
+                error = self._probe_command(command)
+                if error is None:
+                    break
+                errors.append(error)
+            else:
+                error = errors[0]
+
             if error is not None:
                 last_error = error
                 logger.warning(f"FFmpeg profile '{param_key}' does not work on this machine: {error.splitlines()[0]}")
@@ -404,7 +415,7 @@ class FFmpegWriter(FrameWriter):
         return candidates
 
     def _build_ffmpeg_command(self, filepath: Path, param_key: str, encoder_params_str: str,
-                              input_pixel_fmt: str, high_bitdepth: bool) -> List[str]:
+                              input_pixel_fmt: str, high_bitdepth: bool, vulkan_gpu: int = 0) -> List[str]:
         """Build the complete FFmpeg command based on encoder type."""
 
         extra_input_args: List[str] = []
@@ -416,7 +427,7 @@ class FFmpegWriter(FrameWriter):
         if 'vulkan' in param_key:
             # Vulkan requires hardware device initialization
             # The filter chain handles format conversion
-            extra_input_args = ['-init_hw_device', 'vulkan=vk', '-filter_hw_device', 'vk']
+            extra_input_args = ['-init_hw_device', f'vulkan=vk:{vulkan_gpu}', '-filter_hw_device', 'vk']
 
             # Camera formats (grayscale, Bayer, RGB) need to be converted to one that Vulkan can handle
             vulkan_format = 'p010' if high_bitdepth else 'nv12'
