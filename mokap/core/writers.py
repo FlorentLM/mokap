@@ -1,3 +1,4 @@
+import csv
 import logging
 import os
 import shutil
@@ -66,6 +67,8 @@ class FrameWriter(ABC):
     It defines the common interface for all writer types (e.g. video, image sequence).
     """
 
+    INDEX_FIELDS = ('trigger_index', 'frame_number', 'timestamp', 'sync_index')
+
     def __init__(self, filepath: Union[Path, str], pixel_format: str, width: int, height: int, framerate: float,
                  cam_name: str):
         self.filepath = Path(filepath)
@@ -79,6 +82,13 @@ class FrameWriter(ABC):
         # Each writer subclass must define its specific encoding parameters (for metadata logging)
         self._encoding_params: Dict[str, Any] = {}
 
+        stem = self.filepath.stem if self.filepath.suffix == '.mp4' else self.filepath.name
+
+        self.index_path = self.filepath.with_name(f'{stem}_frames.csv')
+
+        self._index_file = None
+        self._index_writer = None
+
     @property
     def encoding_params(self) -> Dict[str, Any]:
         """Returns the specific encoding parameters used by this writer instance."""
@@ -91,7 +101,17 @@ class FrameWriter(ABC):
         Increments the internal counter
         """
         self._write_frame(frame, frame_data)
+        self._write_index(frame_data)
         self.frame_count += 1  # this counter is only incremented if _write_frame succeeds
+
+    def _write_index(self, frame_data: Dict[str, Any]):
+        if self._index_file is None:
+            # line buffered so the index survives a crash
+            self._index_file = open(self.index_path, 'w', newline='', encoding='utf-8', buffering=1)
+            self._index_writer = csv.writer(self._index_file)
+            self._index_writer.writerow(('saved_frame', *self.INDEX_FIELDS))
+
+        self._index_writer.writerow((self.frame_count, *(frame_data.get(k) for k in self.INDEX_FIELDS)))
 
     @abstractmethod
     def _write_frame(self, frame: np.ndarray, frame_data: Dict[str, Any]):
@@ -101,7 +121,8 @@ class FrameWriter(ABC):
     @abstractmethod
     def close(self):
         """Finalizes the writing process and closes any open resources."""
-        pass
+        if self._index_file is not None:
+            self._index_file.close()
 
     def __repr__(self):
         return f"{self.__class__.__name__}(path='{self.filepath}', frames={self.frame_count})"
@@ -193,8 +214,8 @@ class ImageSequenceWriter(FrameWriter):
             raise IOError(f"Disk write failed for frame {self.frame_count}") from e
 
     def close(self):
-        # For image sequences, nothing to finalize
-        pass
+        # For image sequences, nothing else to finalize
+        super().close()
 
 
 class FFmpegWriter(FrameWriter):
@@ -409,7 +430,7 @@ class FFmpegWriter(FrameWriter):
                 output_pixel_fmt = 'yuv420p' if is_cpu else 'nv12'
             extra_encoder_args = ['-pix_fmt', output_pixel_fmt]
 
-        command = [str(self.ffmpeg_path), '-hide_banner']
+        command = [str(self.ffmpeg_path), '-hide_banner', '-nostats']
         command += extra_input_args
         command += [
             '-thread_queue_size', '1024', '-y',
@@ -537,6 +558,8 @@ class FFmpegWriter(FrameWriter):
                 raise IOError("FFmpeg process terminated unexpectedly.") from e
 
     def close(self):
+        super().close()
+
         if not self.proc:
             return
 

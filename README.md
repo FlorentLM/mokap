@@ -210,7 +210,7 @@ ffmpeg:
       -c:v hevc_nvenc -preset fast -tune ll -rc constqp -qp 19 -g 100 -bf 0
     # H.264
     gpu_nvenc_h264: >-
-      -c:v h264_nvenc -preset fast -tune ll -rc constqp -qp 20 -g 100 -bf 0
+      -c:v h264_nvenc -preset fast -tune ll -rc constqp -qp 20 -g 100 -bf 0 -coder cavlc
 
     # --- AMD profile (Windows) ---
     gpu_amf: >-
@@ -228,7 +228,7 @@ ffmpeg:
     gpu_arc_av1: >-
       -c:v av1_qsv -preset veryfast -global_quality 23 -low_power 0 -g 100 -bf 0
     gpu_arc_hevc: >-
-      -c:v hevc_qsv -preset veryfast -global_quality 21 -low_power 0 -g 100 -bf 0
+      -c:v hevc_qsv -preset veryfast -q:v 18 -low_power 1 -g 100 -bf 0
 
 # --- Camera-Specific Definitions ---
 

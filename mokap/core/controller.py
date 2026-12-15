@@ -17,6 +17,7 @@ import numpy as np
 import psutil
 from mokap.core.cameras import CameraFactory, AbstractCamera, CAMERAS_COLOURS
 from mokap.core.triggers import AbstractTrigger, CameraTrigger, RaspberryTrigger, ArduinoTrigger, FTDITrigger
+from mokap.core.sync import PulseTracker, common_pulse
 from mokap.core.writers import FrameWriter, ImageSequenceWriter, FFmpegWriter, prepare_frame
 from mokap.mokap_io import load_config
 from mokap.utils.system import setup_ulimit, safe_replace, exists_check, rm_if_empty
@@ -94,6 +95,19 @@ class CameraController:
         # First/last recorded frame's metadata per camera this session
         self._session_first_frame_meta: List[Optional[Dict]] = [None] * self.nb_cameras
         self._session_last_frame_meta: List[Optional[Dict]] = [None] * self.nb_cameras
+
+        # Frames lost this session
+        self._session_dropped: List[int] = [0] * self.nb_cameras    # received but writer queue was full
+        self._session_missed: List[int] = [0] * self.nb_cameras     # triggered but never received
+        self._queue_warned: List[bool] = [False] * self.nb_cameras
+
+        # Trigger pulses when recording starts and stops (None means immediately)
+        self._pulse_trackers: List[PulseTracker] = [PulseTracker() for _ in self.cameras]
+        self._first_pulse: Optional[List[int]] = None
+        self._recording_start = 0.0
+        self._last_pulse: Optional[List[int]] = None
+        self._prev_pulse: List[Optional[int]] = [None] * self.nb_cameras
+        self._last_pulse_reached: List[Event] = [Event() for _ in self.cameras]
 
         self._finished_saving_events: List[Event] = [Event() for _ in self.cameras]
         for event in self._finished_saving_events:
@@ -404,6 +418,7 @@ class CameraController:
         self._threads = []
 
         self._acquisition_start_ns = time.monotonic_ns()
+        self._pulse_trackers = [PulseTracker() for _ in self.cameras]
 
         if self.hardware_triggered:
             self._trigger_instance.start(self._framerate)
@@ -510,6 +525,35 @@ class CameraController:
             self._session_frame_counts = [0] * self.nb_cameras
             self._session_first_frame_meta = [None] * self.nb_cameras
             self._session_last_frame_meta = [None] * self.nb_cameras
+            self._session_dropped = [0] * self.nb_cameras
+            self._session_missed = [0] * self.nb_cameras
+            self._queue_warned = [False] * self.nb_cameras
+
+            # Leftovers from an aborted session: discard
+            for q in self._writer_queues:
+                while not q.empty():
+                    try:
+                        q.get_nowait()
+                    except Empty:
+                        break
+
+            for event in self._last_pulse_reached:
+                event.clear()
+
+            self._last_pulse = None
+            self._recording_start = time.monotonic()
+
+            if not self.hardware_triggered or not self._framerate or self._framerate <= 0:
+                self._first_pulse = None
+            else:
+                self._first_pulse =  common_pulse(self._pulse_trackers, 1e9 / self._framerate, time.monotonic_ns())
+
+            self._prev_pulse = [p - 1 for p in self._first_pulse] if self._first_pulse else [None] * self.nb_cameras
+
+            if self.hardware_triggered and self._first_pulse is None:
+                logger.warning(
+                    "Could not align the cameras on a common trigger pulse: videos may start a few frames apart."
+                )
 
             # signal that writers can start
             self._recording.set()
@@ -526,6 +570,15 @@ class CameraController:
         try:
             if not self._recording.is_set():
                 return
+
+            if self._first_pulse is not None:
+                elapsed = int((time.monotonic() - self._recording_start) * self._framerate)
+                nb_pulses = 3 + max(elapsed, *(t.count - p for t, p in zip(self._pulse_trackers, self._first_pulse)))
+                self._last_pulse = [p + nb_pulses for p in self._first_pulse]
+
+                deadline = time.monotonic() + max(2.0, 10 / self._framerate)
+                for event in self._last_pulse_reached:
+                    event.wait(timeout=max(0.0, deadline - time.monotonic()))
 
             end_ts = datetime.now().timestamp()
 
@@ -577,7 +630,13 @@ class CameraController:
 
                 if save_format == 'mp4' and frames > 0:
                     video_path = self.full_path / f"{self.session_name}_{cam.name}_session{curr_session['session_nb']}.mp4"
-                    corrections.append((video_path, cam.framerate, actual_fps))
+
+                    if curr_session['hardware_triggered']:
+                        true_fps = cam.framerate
+                    else:
+                        true_fps = (frames + self._session_dropped[i]) / duration if duration > 0 else 0.0
+
+                    corrections.append((video_path, cam.framerate, true_fps))
 
                 # Build the final data block for this camera
                 cam_data_block = {
@@ -602,9 +661,21 @@ class CameraController:
                     'first_sync_index': first_sync,
                     'last_sync_index': last_sync,
                 }
-                if first_sync is not None and last_sync is not None:
-                    # Expected frame count vs. what was actually recorded
-                    sync_block['estimated_dropped_frames'] = max(0, (last_sync - first_sync + 1) - frames)
+                sync_block['first_trigger_index'] = first_meta.get('trigger_index')
+                sync_block['last_trigger_index'] = last_meta.get('trigger_index')
+
+                # Received but not saved (encoder or disk too slow?) or triggered but never received
+                dropped = self._session_dropped[i]
+                missed = self._session_missed[i] if self._first_pulse is not None else None # None = can't say which
+
+                sync_block['dropped_frames'] = dropped
+                sync_block['missed_frames'] = missed
+
+                if dropped or missed:
+                    logger.error(
+                        f"Cam {cam.name}: INCOMPLETE recording, {dropped} frames dropped (writer too slow), "
+                        f"{missed or 0} never received. See the trigger_index column in the *_frames.csv file."
+                    )
 
                 cam_data_block['sync'] = sync_block
 
@@ -642,30 +713,68 @@ class CameraController:
         elapsed_ns = time.monotonic_ns() - self._acquisition_start_ns
         return round(elapsed_ns / period_ns)
 
+    def _enqueue_write(self, cam_idx: int, pulse: int, frame: np.ndarray, frame_data: Dict[str, Any]):
+
+        first = self._first_pulse[cam_idx] if self._first_pulse else None
+        last = self._last_pulse[cam_idx] if self._last_pulse else None
+
+        if first is not None:
+            if pulse < first or self._last_pulse_reached[cam_idx].is_set():
+                return
+
+            frame_data['trigger_index'] = pulse - first
+
+            current = pulse if last is None else min(pulse, last + 1)
+            self._session_missed[cam_idx] += max(0, current - self._prev_pulse[cam_idx] - 1)
+            self._prev_pulse[cam_idx] = pulse
+
+        if last is None or pulse <= last:
+            cam_name = self.cameras[cam_idx].name
+            w_queue = self._writer_queues[cam_idx]
+
+            try:
+                w_queue.put_nowait((frame, frame_data))
+                if not self._queue_warned[cam_idx] and w_queue.qsize() >= self.buffer_size / 2:
+                    self._queue_warned[cam_idx] = True
+                    logger.warning(
+                        f"Cam {cam_name}: Writer queue is half full, the encoder or disk can't keep up. "
+                        f"Frames will be dropped if this continues."
+                    )
+
+            except queue.Full:
+                self._session_dropped[cam_idx] += 1
+
+                if self._session_dropped[cam_idx] % 100 == 1:
+                    logger.error(f"Cam {cam_name}: Writer queue is full. "
+                                 f"{self._session_dropped[cam_idx]} recording frame(s) dropped so far.")
+
+        if last is not None and pulse >= last:
+            self._last_pulse_reached[cam_idx].set()
+
     def _grabber_thread(self, cam_idx: int):
         """Dedicated thread to continuously grab frames from a single camera."""
 
         cam = self.cameras[cam_idx]
-        writer_queue = self._writer_queues[cam_idx]
+        tracker = self._pulse_trackers[cam_idx]
         lock = self._latest_frame_locks[cam_idx]
 
         cam.start_grabbing()
+
         while self._acquiring.is_set():
             try:
                 frame, frame_data = cam.grab_frame(timeout_ms=2000)
+
                 if frame is not None:
+                    pulse = tracker.update(frame_data.get('frame_number'), frame_data.get('timestamp'),
+                                           time.monotonic_ns())
                     frame_data['sync_index'] = self._compute_sync_index()
 
                     # Update the shared buffer for any other thread to read
                     with lock:
                         self._latest_frames[cam_idx] = (frame, frame_data)
 
-                    # Feed the high-priority writer queue.
                     if self._recording.is_set():
-                        try:
-                            writer_queue.put_nowait((frame, frame_data))
-                        except queue.Full:
-                            logger.warning(f"Cam {cam.name}: Writer queue is full. Recording frame dropped.")
+                        self._enqueue_write(cam_idx, pulse, frame, frame_data)
 
             except Exception as e:
                 if self._acquiring.is_set():
@@ -855,7 +964,7 @@ class CameraController:
             logger.warning(f"Could not find FFmpeg to remux {filepath.name}; leaving file as-is.")
             return
 
-        logger.info(f"Remuxing {filepath.name} and correcting framerate to {actual_fps:.3f} fps.")
+        logger.info(f"Remuxing {filepath.name} at {actual_fps:.3f} fps.")
 
         temp_filepath = filepath.with_suffix('.temp.mp4')
 
@@ -1008,6 +1117,11 @@ class CameraController:
     def nb_saved_frames(self) -> Tuple[int, ...]:
         """Count of frames saved in the current session, per camera."""
         return tuple(self._session_frame_counts)
+
+    @property
+    def nb_lost_frames(self) -> Tuple[int, ...]:
+        """Count of frames lost in the current (or last) session, per camera."""
+        return tuple(d + m for d, m in zip(self._session_dropped, self._session_missed))
 
     @property
     def nb_buffered_frames(self) -> Tuple[int, ...]:
