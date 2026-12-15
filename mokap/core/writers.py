@@ -224,9 +224,12 @@ class FFmpegWriter(FrameWriter):
     _available_encoders = None
     _ffmpeg_version = None
     _encoders_lock = threading.Lock()
+    _probe_results: Dict[tuple, Optional[str]] = {}  # test command -> error (None if it works)
+    _probe_lock = threading.Lock()
 
     def __init__(self, filepath: Union[Path, str], ffmpeg_path: Union[Path, str], params: Dict,
-                 use_gpu: bool, profile: Optional[str] = None, **kwargs):
+                 use_gpu: bool, profile: Optional[str] = None, probe_only: bool = False, **kwargs):
+
         super().__init__(filepath, **kwargs)
 
         self.proc: Optional[subprocess.Popen] = None
@@ -281,6 +284,15 @@ class FFmpegWriter(FrameWriter):
                 input_pixel_fmt=input_pixel_fmt,
                 high_bitdepth=high_bitdepth,
             )
+            error = self._probe_command(command)
+            if error is not None:
+                last_error = error
+                logger.warning(f"FFmpeg profile '{param_key}' does not work on this machine: {error.splitlines()[0]}")
+                continue
+
+            if probe_only:
+                return
+
             logger.debug(f"Attempting FFmpeg profile '{param_key}' for '{self.cam_name}': {' '.join(command)}")
 
             try:
@@ -358,20 +370,20 @@ class FFmpegWriter(FrameWriter):
                 'Linux': [
                     ('gpu_nvenc_h264', 'h264_nvenc', (4, 0, 0)),
                     ('gpu_nvenc_h265', 'hevc_nvenc', (4, 0, 0)),
-                    ('gpu_vulkan_h264', 'h264_vulkan', (8, 0, 0)),
-                    ('gpu_vulkan_h265', 'hevc_vulkan', (8, 0, 0)),
                     ('gpu_arc_av1', 'av1_qsv', (5, 0, 0)),
                     ('gpu_vaapi', 'hevc_vaapi', (4, 0, 0)),
                     ('gpu_arc_hevc', 'hevc_qsv', (5, 0, 0)),
+                    ('gpu_vulkan_h264', 'h264_vulkan', (8, 0, 0)),
+                    ('gpu_vulkan_h265', 'hevc_vulkan', (8, 0, 0)),
                 ],
                 'Windows': [
                     ('gpu_nvenc_h264', 'h264_nvenc', (4, 0, 0)),
                     ('gpu_nvenc_h265', 'hevc_nvenc', (4, 0, 0)),
-                    ('gpu_vulkan_h264', 'h264_vulkan', (8, 0, 0)),
-                    ('gpu_vulkan_h265', 'hevc_vulkan', (8, 0, 0)),
                     ('gpu_arc_av1', 'av1_qsv', (5, 0, 0)),
                     ('gpu_amf', 'hevc_amf', (4, 0, 0)),
                     ('gpu_arc_hevc', 'hevc_qsv', (5, 0, 0)),
+                    ('gpu_vulkan_h264', 'h264_vulkan', (8, 0, 0)),
+                    ('gpu_vulkan_h265', 'hevc_vulkan', (8, 0, 0)),
                 ],
                 'Darwin': [
                     ('gpu_videotoolbox', 'hevc_videotoolbox', (4, 0, 0)),
@@ -406,11 +418,9 @@ class FFmpegWriter(FrameWriter):
             # The filter chain handles format conversion
             extra_input_args = ['-init_hw_device', 'vulkan=vk', '-filter_hw_device', 'vk']
 
-            # For grayscale input, we need to convert to a format Vulkan can handle
-            if input_pixel_fmt == 'gray':
-                extra_encoder_args = ['-vf', 'format=nv12,hwupload']
-            else:
-                extra_encoder_args = ['-vf', 'hwupload']
+            # Camera formats (grayscale, Bayer, RGB) need to be converted to one that Vulkan can handle
+            vulkan_format = 'p010' if high_bitdepth else 'nv12'
+            extra_encoder_args = ['-vf', f'format={vulkan_format},hwupload']
 
         elif 'vaapi' in param_key:
             # VAAPI needs a filter chain with hwupload
@@ -447,6 +457,42 @@ class FFmpegWriter(FrameWriter):
         command.append(str(filepath))
 
         return command
+
+    def _probe_command(self, command: List[str]) -> Optional[str]:
+        """
+        Encodes a few blank frames (without writing a file) and returns any error.
+        """
+        test_command = command[:command.index('-movflags')] + ['-f', 'null', '-']
+        test_command[test_command.index('-framerate') + 1] = '30'  # irrelevant here
+        test_command[1:1] = ['-v', 'error']
+
+        key = tuple(test_command)
+
+        bytes_per_pixel = {'RGB8': 3, 'BGR8': 3, 'Mono10': 2, 'Mono12': 2, 'Mono16': 2}.get(self.pixel_format, 1)
+
+        with FFmpegWriter._probe_lock:
+            if key not in FFmpegWriter._probe_results:
+                try:
+                    result = subprocess.run(
+                        test_command,
+                        input=bytes(self.width * self.height * bytes_per_pixel * 5),
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE,
+                        timeout=15
+                    )
+                    error = None
+
+                    if result.returncode != 0:
+                        error = result.stderr.decode('utf-8', errors='replace').strip() or f'exit code {result.returncode}'
+
+                except subprocess.TimeoutExpired:
+                    error = 'test encode timed out'
+                except OSError as e:
+                    error = str(e)
+
+                FFmpegWriter._probe_results[key] = error
+
+            return FFmpegWriter._probe_results[key]
 
     def _drain_stderr(self, proc: subprocess.Popen):
         """
