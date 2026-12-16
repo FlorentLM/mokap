@@ -69,7 +69,6 @@ ffmpeg:
     cpu_h265: >-
       -c:v libx265 -preset superfast -tune zerolatency -crf 20 -x265-params "vbv-maxrate=60000k:vbv-bufsize=120000k:keyint=100:min-keyint=100"
 
-    # [ General GPU Vulkan profiles ]
     # [ General GPU Vulkan profiles (FFmpeg 8 only, version 9 corrupts them) ]
     # Prefer h264. hevc_vulkan ignores -qp with -g 1 (lower quality) and is slower
     gpu_vulkan_h264: >-
