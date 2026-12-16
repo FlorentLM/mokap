@@ -212,8 +212,12 @@ ffmpeg:
       -c:v h264_nvenc -preset p1 -tune ll -rc constqp -qp 20 -g 100 -bf 0 -coder cavlc
 
     # --- AMD profile (Windows) ---
-    gpu_amf: >-
-      -c:v hevc_amf -preset quality -low_latency 1 -rc vbr_hq -quality 20 -g 100 -bf 0
+    # H.264
+    gpu_amf_h264: >-
+      -c:v h264_amf -usage lowlatency -quality speed -rc cqp -qp_i 20 -qp_p 20 -g 100 -bf 0 -coder cavlc
+    # H.265
+    gpu_amf_h265: >-
+      -c:v hevc_amf -usage lowlatency -quality speed -rc cqp -qp_i 20 -qp_p 20 -g 100 -bf 0
 
     # --- AMD profile (Linux) ---
     gpu_vaapi: >-
