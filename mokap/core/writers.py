@@ -233,6 +233,9 @@ class ImageSequenceWriter(FrameWriter):
 class FFmpegWriter(FrameWriter):
     """Writes frames to a video file by piping them to an FFmpeg subprocess."""
 
+    # Recordings are randomly corrupted from this version (seen with FFmpeg 9.1 and NVIDIA driver 582)
+    _VULKAN_BROKEN_SINCE = (9, 0, 0)
+
     _available_encoders = None
     _ffmpeg_version = None
     _encoders_lock = threading.Lock()
@@ -318,6 +321,12 @@ class FFmpegWriter(FrameWriter):
                 last_error = error
                 logger.warning(f"FFmpeg profile '{param_key}' does not work on this machine: {error.splitlines()[0]}")
                 continue
+
+            if 'vulkan' in param_key and self._get_ffmpeg_version(self.ffmpeg_path) >= self._VULKAN_BROKEN_SINCE:
+                logger.warning(
+                    f"FFmpeg 9+ can produce corrupted videos with '{param_key}'. "
+                    f"Use FFmpeg 8 or another profile, or double-check your videos."
+                )
 
             if probe_only:
                 return
@@ -428,6 +437,8 @@ class FFmpegWriter(FrameWriter):
 
                 if ffmpeg_version < min_version:
                     continue
+                if 'vulkan' in profile_key and ffmpeg_version >= self._VULKAN_BROKEN_SINCE:
+                    continue
                 if profile_key in params and encoder_name in available_encoders and profile_key not in candidates:
                     candidates.append(profile_key)
 
@@ -486,7 +497,7 @@ class FFmpegWriter(FrameWriter):
         command = [str(self.ffmpeg_path), '-hide_banner', '-nostats']
         command += extra_input_args
         command += [
-            '-thread_queue_size', '1024', '-y',
+            '-y',
             '-s', f'{self.width}x{self.height}',
             '-f', 'rawvideo',
             '-framerate', f'{self.framerate:.3f}',
@@ -571,7 +582,7 @@ class FFmpegWriter(FrameWriter):
 
                 # Parse version from first line, e.g., "ffmpeg version 8.0.1-full_build ..."
                 import re
-                match = re.search(r'ffmpeg version (\d+)\.(\d+)(?:\.(\d+))?', result)
+                match = re.search(r'ffmpeg version n?(\d+)\.(\d+)(?:\.(\d+))?', result)
                 if match:
                     major = int(match.group(1))
                     minor = int(match.group(2))
@@ -579,8 +590,9 @@ class FFmpegWriter(FrameWriter):
                     FFmpegWriter._ffmpeg_version = (major, minor, patch)
                     logger.debug(f"Detected FFmpeg version: {major}.{minor}.{patch}")
                 else:
-                    logger.warning("Could not parse FFmpeg version, assuming 6.0.0+")
-                    FFmpegWriter._ffmpeg_version = (6, 0, 0)
+                    # Dev builds have no version number
+                    logger.warning("Could not parse FFmpeg version (dev build?), assuming a recent one.")
+                    FFmpegWriter._ffmpeg_version = (99, 0, 0)
 
                 return FFmpegWriter._ffmpeg_version
 
