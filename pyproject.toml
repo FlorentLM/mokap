@@ -25,7 +25,7 @@ dependencies = [
     "jax>=0.7",
     "pyserial>=3.5",
     "polars>=1.31.0",
-    "pywin32",
+    "pywin32; sys_platform == 'win32'",
     "pyarrow>=25.0.1",
 ]
 [tool.setuptools]
