@@ -342,10 +342,9 @@ You can also use one of the cameras to act as a hardware trigger for the others.
 - [x] Add support for Arduino triggers
 - [x] Add support for FLIR cameras
 - [x] Add support for cameras as trigger
-- [ ] Add support for other camera brands
-- [ ] Add support for AMD GPU encoding
-- [x] ~~Finish calibration mode~~  erm... needs some fixes 
-- [ ] Embed useful metadata in the videos / images
+- [x] Add support for other camera brands
+- [x] Add support for AMD GPU encoding
+- [x] Finish calibration mode: [Lucida is ready](https://github.com/FlorentLM/lucida)
 
 
 <p>(<a href="#readme-top">back to top</a>)</p>
