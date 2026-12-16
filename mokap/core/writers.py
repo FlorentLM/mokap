@@ -417,6 +417,7 @@ class FFmpegWriter(FrameWriter):
                     ('gpu_nvenc_h264', 'h264_nvenc', (4, 0, 0)),
                     ('gpu_nvenc_h265', 'hevc_nvenc', (4, 0, 0)),
                     ('gpu_arc_av1', 'av1_qsv', (5, 0, 0)),
+                    ('gpu_vaapi_intel', 'hevc_vaapi', (4, 0, 0)),
                     ('gpu_vaapi', 'hevc_vaapi', (4, 0, 0)),
                     ('gpu_arc_hevc', 'hevc_qsv', (5, 0, 0)),
                     ('gpu_vulkan_h264', 'h264_vulkan', (8, 0, 0)),
@@ -441,6 +442,8 @@ class FFmpegWriter(FrameWriter):
                 if ffmpeg_version < min_version:
                     continue
                 if 'vulkan' in profile_key and ffmpeg_version >= self._VULKAN_BROKEN_SINCE:
+                    continue
+                if profile_key == 'gpu_vaapi_intel' and not self._uses_intel_gpu(params.get(profile_key, '')):
                     continue
                 if profile_key in params and encoder_name in available_encoders and profile_key not in candidates:
                     candidates.append(profile_key)
@@ -572,6 +575,16 @@ class FFmpegWriter(FrameWriter):
                         logger.debug(f"FFmpeg [{self.cam_name}]: {decoded}")
         except Exception:
             pass
+
+    @staticmethod
+    def _uses_intel_gpu(encoder_params_str: str) -> bool:
+        """Whether the -vaapi_device in these parameters is an Intel GPU (Linux only)"""
+        try:
+            args = shlex.split(encoder_params_str)
+            device = Path(args[args.index('-vaapi_device') + 1]).resolve().name  # can be a /dev/dri/by-path link
+            return Path(f'/sys/class/drm/{device}/device/vendor').read_text().strip() == '0x8086'
+        except (ValueError, IndexError, OSError):
+            return False
 
     @staticmethod
     def _get_ffmpeg_version(ffmpeg_path: Union[Path, str]) -> Tuple[int, int, int]:

@@ -96,6 +96,11 @@ ffmpeg:
     gpu_vaapi: >-
       -vaapi_device /dev/dri/renderD128 -c:v hevc_vaapi -qp 21 -g 100 -bf 0
 
+    # [ Intel VAAPI profile (Linux) ]
+    # Much faster than gpu_vaapi on Intel
+    gpu_vaapi_intel: >-
+      -vaapi_device /dev/dri/renderD128 -c:v hevc_vaapi -qp 21 -g 100 -bf 0 -low_power 1
+
     # [ Apple profiles ]
     gpu_videotoolbox: >-
       -c:v hevc_videotoolbox -realtime true -q:v 80 -allow_sw 1 -g 100
