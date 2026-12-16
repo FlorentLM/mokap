@@ -1,16 +1,12 @@
-"""
-The worker focuses on:
-- Registering detections with the calibration tool
-- Managing calibration policy (auto-sample, auto-compute)
-- Pose estimation
-- Save/Load operations
-"""
 import logging
 from typing import Union, Optional
+import numpy as np
 from PySide6.QtCore import QObject, Signal, Slot
 from lucida import CameraModel
-from lucida.calibration import MonocularCalibrationTool, CharucoBoard, ChessBoard
-from mokap.gui.workers import IndexedDetection
+from lucida.calibration import MonocularCalibrationTool, CharucoBoard, ChessBoard, Profile
+from lucida.geometry import project_full
+from mokap.gui.workers import IndexedDetection, SOLVE_LOCK
+from mokap.gui.workers.board_refiner import SolvedViews
 
 
 logger = logging.getLogger(__name__)
@@ -18,157 +14,192 @@ logger = logging.getLogger(__name__)
 
 class MonocularWorker(QObject):
     """
-    Worker for monocular camera calibration.
-    
-    Receives detection results from a separate DetectorThread.
-    Manages calibration logic and updates CameraModel.
-    
-    Signals emitted are for UI refresh only, no data payloads.
+    Single-camera calibration of one CameraModel, fed by a DetectorWorker.
     """
 
-    # Lifecycle signals
-    finished = Signal()              # Emitted when processing is complete
-    error = Signal(Exception)        # Emitted on errors
     blocking = Signal(bool)          # Emitted when long computation starts/ends
 
     # UI refresh signals
-    detection_updated = Signal()     # Detection state changed
-    coverage_updated = Signal()      # Sample added, coverage changed  
-    intrinsics_updated = Signal()    # Intrinsics were recomputed
-    pose_updated = Signal()          # Pose estimation updated
-    
-    # Stage management
-    stage_changed = Signal(int)
+    detection_updated = Signal()
+    coverage_updated = Signal()
+    intrinsics_updated = Signal()
+    pose_updated = Signal(object)    # Board reprojection: inner points, outer corners, rms
+    status = Signal(str)             # Brief outcome msg of the last action
+    rig_refined_changed = Signal(bool)
+    loaded = Signal(str)             # Intrinsics loaded from this file
+
+    solved = Signal(object)          # SolvedViews
 
     def __init__(
             self,
             camera_model: 'CameraModel',
             calibration_board: Union['ChessBoard', 'CharucoBoard'],
-            min_samples: int = 15,
-            max_samples: int = 100
+            profile: Optional['Profile'] = None,
+            recompute_every: int = 10,
+            rig_refined: bool = False,
     ):
         super().__init__()
 
         self._camera_model = camera_model
         self._board = calibration_board
+        self._profile = profile if profile is not None else Profile.load('macro')
 
-        self._tool = MonocularCalibrationTool(
-            camera=self._camera_model,
-            calibration_board=self._board,
-            min_samples=min_samples,
-            max_samples=max_samples
-        )
+        self._tool = MonocularCalibrationTool(camera_model, calibration_board, profile=self._profile)
 
         self._paused = False
-        self._current_stage = 0
+        self._rig_refined = rig_refined
         self._latest_detection: Optional['IndexedDetection'] = None
 
         # TODO: make configurable from GUI
         self._auto_sample = True
         self._auto_compute = True
-        self._coverage_threshold = 75.0
-        self._area_threshold = 0.1
+        self._recompute_every = recompute_every
 
-        self._last_calib_failed = False  # avoids retrying the same rejected calibration every frame
+        self._accepted_since_compute = 0    # since the last solve attempt
+        self._computed_once = False
+
+        self._known_version = camera_model.intrinsics.version
 
     # Handle detections
 
-    @property
-    def latest_detection(self) -> Optional['IndexedDetection']:
-        """Most recent detection result for UI display."""
-        return self._latest_detection
-
     @Slot(object)
     def on_detection(self, result: 'IndexedDetection'):
-        """
-        Handle detection results from DetectorThread.
-        This is called when a detection arrives.
-        """
         if self._paused:
-            self.finished.emit()
             return
 
-        # Store for UI access
         self._latest_detection = result
+        tool = self._tool
 
-        if self._current_stage != 0:
+        if not result.valid:
             self.detection_updated.emit()
-            self.finished.emit()
             return
 
-        if result.valid:
-            accepted = self._tool.register_detection(
-                result.image_points,
-                min_area=self._area_threshold if self._auto_sample else -1
-            )
+        # Auto-sample off: an unreachable area gain
+        accepted = tool.register_detection(result, min_area=None if self._auto_sample else np.inf)
 
-            self.detection_updated.emit()
+        self.detection_updated.emit()
 
-            if accepted:
-                self._last_calib_failed = False
-                self.coverage_updated.emit()
+        if accepted:
+            self._accepted_since_compute += 1
+            self.coverage_updated.emit()
 
-            # Intrinsics calibration
-            if self._auto_compute and not self._last_calib_failed:
-                if (self._tool.current_coverage >= self._coverage_threshold and
-                        self._tool.sample_count >= self._tool._min_samples):
-                    self._compute_intrinsics()
+        if (self._auto_compute and not self._rig_refined
+                and (not self._computed_once or self._accepted_since_compute >= self._recompute_every)
+                and tool.sample_count >= tool.min_samples
+                and tool.current_coverage >= self._profile.monocular.min_coverage):
+            self._compute_intrinsics()
 
-            if self._tool.estimate_pose():
-                self.pose_updated.emit()
-
-        else:
-            # Invalid detection: still notify UI to clear overlays
-            self.detection_updated.emit()
-
-        self.finished.emit()
+        if result.pose is not None:
+            T_b2c, rms = result.pose
+            cam = self._camera_model
+            points = np.vstack([self._board.object_points, self._board.corner_points])
+            points = np.asarray(project_full(points, T_b2c, cam.K, cam.D, distortion_model=cam.distortion_model))
+            self.pose_updated.emit((points[:-4], points[-4:], rms))
 
     def _compute_intrinsics(self):
-        """Run intrinsics computation with UI blocking."""
+        """Solve on the buffered views when no other solve is running."""
+
+        self._computed_once = True
+        self._accepted_since_compute = 0
+
+        tool = self._tool
 
         self.blocking.emit(True)
-        success = self._tool.compute_intrinsics(keep_samples=False)
-        self.blocking.emit(False)
+        try:
+            with SOLVE_LOCK:
+                if self._camera_model.intrinsics.version != self._known_version:
+                    logger.info(f"[{self.name}] Intrinsics were replaced: solve cancelled.")
+                    return
 
-        self._last_calib_failed = not success
-        
-        if success:
-            self.intrinsics_updated.emit()
-            self.coverage_updated.emit()  # Coverage was cleared
-        else:
-            logger.debug(f"[{self.name}] Intrinsics computation failed.")
+                try:
+                    solved = tool.compute_intrinsics(keep_samples=True) and tool.last_result_accepted
+                    recovered = None if solved or tool.last_result_outdated else tool.recover_intrinsics()
+                finally:
+                    if not tool.last_result_outdated:   # (otherwise set_rig_refined or resync is on its way)
+                        self._known_version = self._camera_model.intrinsics.version
+
+                intrinsics = self._camera_model.intrinsics.copy()
+                views = tool.samples
+
+            if tool.last_result_outdated:
+                self.status.emit("Intrinsics were replaced: solve discarded.")
+
+            elif solved:
+                self.status.emit(f"Solved: {tool.sample_count} views, RMS {intrinsics.rms:.3f} px.")
+                self.intrinsics_updated.emit()
+                self.solved.emit(SolvedViews(self.name, self._board, self._profile, intrinsics, views))
+
+            elif recovered not in (None, 'kept'):
+                self.status.emit(f"Solve rejected, using a rough estimate ({recovered}).")
+                self.intrinsics_updated.emit()
+
+            elif tool.sample_count < tool.min_samples:
+                self.status.emit(f"Not enough views ({tool.sample_count}/{tool.min_samples}).")
+
+            else:
+                self.status.emit("Solve rejected. Keep collecting views.")
+
+        except Exception:
+            logger.exception(f"[{self.name}] Intrinsics solve crashed.")
+            self.status.emit("Solve crashed.")
+        finally:
+            self.blocking.emit(False)
+
+    @Slot(object, object, object)
+    def on_board_refined(self, board: Union['ChessBoard', 'CharucoBoard'], profile: 'Profile', points: np.ndarray):
+        """Use the refined points and solve the current views again."""
+
+        if self._rig_refined or board is not self._board or profile is not self._profile:
+            return
+
+        self._tool.board_points = points
+
+        if self._computed_once and self._tool.sample_count >= self._tool.min_samples:
+            if self._auto_compute:
+                self._compute_intrinsics()
+            else:
+                self.status.emit("Board refined: compute again to use it.")
 
     # Manual controls
 
     @Slot()
     def add_sample(self):
-        """Manually add current detection as a sample."""
-
         if self._latest_detection is not None and self._latest_detection.valid:
-            self._tool.register_detection(
-                self._latest_detection.image_points,
-                min_area=-1  # Force accept
-            )
+            if self._tool.register_detection(self._latest_detection, min_area=-1):    # force accept
+                self._accepted_since_compute += 1
             self.coverage_updated.emit()
 
     @Slot()
     def clear_samples(self):
-        """Clear all accumulated samples."""
         self._tool.clear_samples()
+        self._accepted_since_compute = 0
+        self._computed_once = False
         self.coverage_updated.emit()
 
     @Slot()
     def compute_intrinsics(self):
-        """Manually trigger intrinsics computation."""
+        if self._rig_refined:
+            self.status.emit("Refined with the rig: 'Clear intrinsics' to solve this camera alone.")
+            return
         self._compute_intrinsics()
 
     @Slot()
     def clear_intrinsics(self):
-        """Reset intrinsics to initial guess."""
         self._tool.clear_intrinsics()
-        self._tool.clear_samples()
+        self.solved.emit(SolvedViews(self.name, self._board, self._profile))    # views no longer count
+        self.clear_samples()
+        self.set_rig_refined(False)
         self.intrinsics_updated.emit()
-        self.coverage_updated.emit()
+
+    @Slot(bool)
+    def set_rig_refined(self, refined: bool):
+        self._rig_refined = refined
+        self._known_version = self._camera_model.intrinsics.version
+        if refined:
+            self._tool.board_points = None  # BA's refined board points are in the board class
+        self._accepted_since_compute = 0
+        self._computed_once = False
+        self.rig_refined_changed.emit(refined)
 
     # Configuration
 
@@ -182,104 +213,76 @@ class MonocularWorker(QObject):
 
     @Slot(object)
     def update_board(self, board: Union['ChessBoard', 'CharucoBoard']):
-        """Swap the calibration board and recreate the tool for it."""
-
-        logger.debug(f"[{self.name}] Board changed, recreating tool.")
-
         self._board = board
-        self._tool = MonocularCalibrationTool(
-            camera=self._camera_model,
-            calibration_board=self._board,
-            min_samples=self._tool._min_samples,
-            max_samples=self._tool._max_samples
-        )
-        
+        self._rebuild_tool()
+
+    @Slot(object)
+    def update_profile(self, profile: 'Profile'):
+        self._profile = profile
+        self._rebuild_tool()
+
+    def _rebuild_tool(self):
+        self._tool = MonocularCalibrationTool(self._camera_model, self._board, profile=self._profile)
+        self._known_version = self._camera_model.intrinsics.version
         self._latest_detection = None
-        self.coverage_updated.emit()
-        self.intrinsics_updated.emit()
+        self.clear_samples()
 
     # State management
 
     def set_paused(self, paused: bool):
         self._paused = paused
 
-    @Slot(int)
-    def set_stage(self, stage: int):
-        if stage == self._current_stage:
-            return
-
-        self._current_stage = stage
-        self._tool.clear_samples()
-
-        logger.debug(f"[{self.name}] Stage changed to {stage}")
-        self.stage_changed.emit(stage)
-        self.coverage_updated.emit()
-
-    @Slot()
-    def reset(self):
-        """Full reset of worker state."""
-        self._last_calib_failed = False
-        self._latest_detection = None
-        self._tool.clear_samples()
-        self._tool.clear_intrinsics()
-
-        self.intrinsics_updated.emit()
-        self.coverage_updated.emit()
-
     @Slot()
     def resync(self):
-        """Reflect intrinsics that were updated externally (e.g. loaded from file)."""
-        self._auto_sample = False  # don't let auto-collection overwrite what was just loaded
+        """Intrinsics loaded: they become the reference."""
+
+        self._auto_sample = False  # prevent overwriting what was just loaded
         self._auto_compute = False
 
-        # Notify UI to updates plots
+        self._tool.resync()
+        self._known_version = self._camera_model.intrinsics.version
+        self._accepted_since_compute = 0
+        self._computed_once = False
+
         self.intrinsics_updated.emit()
 
-        # Notify UI to update coverage (if samples exist)
-        if self._tool.sample_count > 0:
-            self.coverage_updated.emit()
-
-    # Save / load
+    # Load
 
     @Slot(str)
     def load_intrinsics(self, file_path: str):
-        """Load intrinsics from a TOML file."""
-        try:
-            loaded_cam = CameraModel.load(file_path, self._camera_model.name)
-            
-            with self._camera_model.intrinsics.locked():
-                self._camera_model.intrinsics.K = loaded_cam.intrinsics.K
-                self._camera_model.intrinsics.D = loaded_cam.intrinsics.D
-                self._camera_model.intrinsics.rms = loaded_cam.intrinsics.rms
-                self._camera_model.intrinsics.stats = loaded_cam.intrinsics.stats.copy()
+        """Load intrinsics from a TOML file (a single camera, or a rig containing this camera)."""
 
+        try:
+            loaded = CameraModel.load(file_path, self._camera_model.name).intrinsics
+
+            if tuple(loaded.image_size) != tuple(self._camera_model.image_size):
+                raise ValueError(
+                    f"image size {tuple(loaded.image_size)}, the camera has "
+                    f"{tuple(self._camera_model.image_size)} (different ROI?)"
+                )
+
+            self._camera_model.intrinsics = loaded.copy()
             self.resync()
+            self.loaded.emit(file_path)
 
         except Exception as e:
             logger.error(f"[{self.name}] Failed to load intrinsics: {e}")
-            self.error.emit(e)
+            self.status.emit(f"Not loaded: {e}")
 
-    @Slot(str)
-    def save_intrinsics(self, file_path: str):
-        """Save current camera intrinsics to a TOML file."""
-        try:
-            self._camera_model.save(file_path)
-        except Exception as e:
-            logger.error(f"[{self.name}] Failed to save intrinsics: {e}")
-            self.error.emit(e)
+    # Reads for the UI thread
 
-    # Properties
+    @property
+    def latest_detection(self) -> Optional['IndexedDetection']:
+        return self._latest_detection
 
     @property
     def name(self):
         return self._camera_model.name
 
     @property
-    def tool(self):
-        return self._tool
+    def rig_refined(self) -> bool:
+        return self._rig_refined
 
     @property
-    def current_coverage(self) -> float:
-        if self._tool is not None:
-            return self._tool.current_coverage
-        return 0.0
+    def tool(self):
+        return self._tool

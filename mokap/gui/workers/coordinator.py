@@ -1,27 +1,40 @@
 import logging
+from pathlib import Path
 from typing import Optional, Union
 from PySide6.QtCore import QObject, Signal, Slot
 from lucida import CameraRig
-from lucida.calibration import ChessBoard, CharucoBoard
+from lucida.calibration import CalibrationTarget, ChessBoard, CharucoBoard, Profile, offline
 
 logger = logging.getLogger(__name__)
 
 
 class CalibrationCoordinator(QObject):
-    """Coordinates calibration stage/anchor state across all workers."""
+    """
+    Calibration state shared by all workers: board, profile, anchor, and whether the rig is refined
+    (by a bundle adjustment, or loaded with every camera placed)
+    """
 
-    broadcast_stage = Signal(int)
-    broadcast_board_changed = Signal(object)  # ChessBoard or CharucoBoard
-    broadcast_reset = Signal()
+    broadcast_rig_refined = Signal(bool)
+    broadcast_board_changed = Signal(object)
+    broadcast_profile_changed = Signal(object)
     broadcast_parameters_loaded = Signal()
     broadcast_anchor_camera_changed = Signal(str)
-    request_refinement = Signal()
+    request_load = Signal(object, object, str)  # rig, board (or None), anchor camera ('' if none)
 
-    def __init__(self, rig: 'CameraRig'):
+    def __init__(
+            self,
+            rig: 'CameraRig',
+            board: Union['ChessBoard', 'CharucoBoard'],
+            profile: 'Profile',
+            profile_ref: str = 'macro',
+    ):
         super().__init__()
-        
+
         self._rig = rig
-        self._current_stage = 0
+        self._board = board
+        self._profile = profile
+        self._profile_ref = profile_ref
+        self._rig_refined = self._all_placed()
 
         anchor = rig.anchor_camera  # a CameraModel or None (not a name)
         self._anchor_cam: Optional[str] = anchor.name if anchor is not None else None
@@ -32,116 +45,165 @@ class CalibrationCoordinator(QObject):
     def rig(self) -> 'CameraRig':
         return self._rig
 
-    # Stage management
+    @property
+    def board(self) -> Union['ChessBoard', 'CharucoBoard']:
+        return self._board
 
-    @Slot(int)
-    def set_stage(self, stage: int):
-        """Set the calibration stage: 0 = Intrinsics (monocular), 1 = Extrinsics (multiview)."""
-        if stage == self._current_stage:
-            return
+    @property
+    def profile(self) -> 'Profile':
+        return self._profile
 
-        logger.info(f"[Coordinator] Stage transition: {self._current_stage} -> {stage}")
+    @property
+    def profile_ref(self) -> str:
+        return self._profile_ref
 
-        if stage == 0:
-            self.broadcast_reset.emit()  # going back to Intrinsics needs a full reset
+    # Rig state
 
-        self._current_stage = stage
-        self.broadcast_stage.emit(stage)
+    def _all_placed(self, anchor_name: Optional[str] = None) -> bool:
+
+        if len(self._rig) < 2:
+            return False
+
+        if anchor_name is None:
+            anchor = self._rig.anchor_camera
+            anchor_name = anchor.name if anchor is not None else None
+
+        return all(cam.intrinsics.is_set and (cam.extrinsics.is_set or cam.name == anchor_name)
+                   for cam in self._rig)
+
+    @property
+    def rig_refined(self) -> bool:
+        return self._rig_refined
+
+    @Slot(bool)
+    def notify_refinement(self, kept: bool):
+        if kept:
+            self._rig_refined = True
+            self.broadcast_rig_refined.emit(True)
 
     # Board management
 
     @Slot(object)
     def update_board(self, new_board: Union['ChessBoard', 'CharucoBoard']):
-        """Swap the calibration board: invalidates all accumulated calibration data."""
-        logger.info("[Coordinator] Board parameters changed. Triggering full reset.")
+        """Workers drop their samples, calibration is kept."""
+        if new_board.same_pattern(self._board):
+            return
 
-        self._current_stage = 0
-        self.broadcast_stage.emit(0)
-        self.broadcast_reset.emit()
+        logger.info("[Coordinator] Board changed: samples cleared.")
+
+        self._board = new_board
         self.broadcast_board_changed.emit(new_board)
+
+    # Profile management
+
+    @Slot(str)
+    def set_profile(self, name_or_path: str):
+        """Preset name or TOML path."""
+        try:
+            profile = Profile.load(name_or_path)
+        except (FileNotFoundError, ValueError) as e:
+            logger.error(f"[Coordinator] Could not load calibration profile: {e}")
+            return
+
+        self._profile = profile
+        self._profile_ref = str(name_or_path)
+
+        logger.info(f"[Coordinator] Calibration profile: '{profile.name}'")
+
+        self.broadcast_profile_changed.emit(profile)
 
     # Seed camera
 
     @Slot(str)
     def set_seed_camera(self, camera_name: str):
-        """User manually changed the seed via UI."""
-        try:
-            self._rig.get_index(camera_name)
-            self._anchor_cam = camera_name
-            logger.info(f"[Coordinator] Seed camera set to: {camera_name}")
-            self.broadcast_anchor_camera_changed.emit(camera_name)
-        except KeyError:
-            logger.error(f"[Coordinator] Unknown camera: {camera_name}")
-
-    @Slot(str)
-    def notify_anchor_changed(self, new_anchor_name: str):
-        """The Worker/Tool automatically picked a better anchor."""
-        self._anchor_cam = new_anchor_name
-        self.broadcast_anchor_camera_changed.emit(new_anchor_name)
-
-    # Multiview refinement
-
-    @Slot()
-    def trigger_refinement(self):
-        """Entry point for the GUI button."""
-        if self._current_stage == 0:
-            logger.warning("[Coordinator] Cannot refine in Intrinsics stage.")
-            return
-
-        logger.info("[Coordinator] Triggering system-wide refinement...")
-        self.request_refinement.emit()
+        """Chosen by the user, or a better one picked by the multiview tool."""
+        logger.info(f"[Coordinator] Seed camera: {camera_name}")
+        self._anchor_cam = camera_name
+        self.broadcast_anchor_camera_changed.emit(camera_name)
 
     # Calibration I/O
 
     @Slot(str)
     def load_calibration(self, file_path: str):
-        """Load calibration from a TOML file and update the CameraRig."""
+        """The multiview worker updates the rig, then notify_loaded is called."""
         try:
             loaded_rig = CameraRig.load(file_path)
 
             loaded_anchor = loaded_rig.anchor_camera
             anchor_name = loaded_anchor.name if loaded_anchor is not None else self._anchor_cam
 
-            has_all_extrinsics = True
-            with self._rig.locked():
-                for cam in loaded_rig:
+            loaded = []
+            for cam in loaded_rig:
+                if cam.name not in self._rig:
+                    logger.warning(f"[Coordinator] '{cam.name}' skipped: not connected.")
 
-                    if cam.name not in self._rig:
-                        continue
+                elif tuple(cam.image_size) != tuple(self._rig[cam.name].image_size):
+                    logger.warning(f"[Coordinator] '{cam.name}' skipped: image size {tuple(cam.image_size)}, the camera "
+                                   f"has {tuple(self._rig[cam.name].image_size)} (different ROI?).")
 
-                    self._rig[cam.name] = cam.copy()
+                else:
+                    loaded.append(cam)
 
-                    if not cam.extrinsics.is_set and not cam.name == anchor_name:
-                        has_all_extrinsics = False
+            if not loaded:
+                logger.error(f"[Coordinator] Nothing loaded from {file_path}: no camera matches.")
+                return
 
-            del loaded_rig
+            # The anchor has to be a camera that the file places
+            placed = [cam.name for cam in loaded if cam.extrinsics.is_set or cam.name == anchor_name]
+            if any(cam.extrinsics.is_set for cam in loaded) and anchor_name not in placed:
+                anchor_name = placed[0]
 
-            self._anchor_cam = anchor_name
-            logger.info(f"[Coordinator] Loaded calibration from {file_path} (anchor: {anchor_name})")
+            board = None
+            if 'board' in loaded_rig.metadata:
+                board_path = offline.resolve_path(Path(file_path).parent, loaded_rig.metadata['board'])
 
-            # Decide on Stage Switch
-            if has_all_extrinsics and len(self._rig) > 1:
-                logger.info("[Coordinator] Loaded valid extrinsics. Switching to Extrinsics mode.")
-                self.set_stage(1)
-            else:
-                self.set_stage(0)
+                try:
+                    board = CalibrationTarget.load(board_path)
 
-            self.broadcast_parameters_loaded.emit()
+                    if not isinstance(board, ChessBoard):     # (a CharucoBoard is one too)
+                        raise ValueError(f"{type(board).__name__} is not supported")
 
-            if anchor_name:
-                self.broadcast_anchor_camera_changed.emit(anchor_name)  # syncs the seed-camera dropdown too
+                    self.update_board(board)
 
-            if self._current_stage == 1:
-                self.broadcast_reset.emit()  # Multiview worker's buffered samples no longer apply
+                except Exception as e:
+                    logger.warning(f"[Coordinator] Board not loaded ({board_path}): {e}. Keeping the current one.")
+                    board = None
+
+            logger.info(f"[Coordinator] Loading calibration from {file_path} (anchor: {anchor_name})")
+            self.request_load.emit(CameraRig(loaded, metadata=loaded_rig.metadata), board, anchor_name or '')
 
         except Exception as e:
             logger.error(f"[Coordinator] Failed to load calibration: {e}")
 
     @Slot(str)
+    def notify_loaded(self, anchor_name: str):
+        """The rig has the loaded calibration."""
+
+        self._anchor_cam = anchor_name or None
+        self.broadcast_parameters_loaded.emit()
+
+        self._rig_refined = self._all_placed(self._anchor_cam)
+        self.broadcast_rig_refined.emit(self._rig_refined)
+
+        if anchor_name:
+            self.broadcast_anchor_camera_changed.emit(anchor_name)
+
+    @Slot(str)
     def save_calibration(self, file_path: str):
-        """Save the current CameraRig configuration to a TOML file."""
+        """Save the rig and the board (board points may have been refined)."""
         try:
-            self._rig.save(file_path)
-            logger.info(f"[Coordinator] Saved calibration to {file_path}")
+            rig_path = Path(file_path)
+            board_path = rig_path.with_name(f"{rig_path.stem}_board.toml")
+
+            self._board.save(board_path)
+
+            self._rig.metadata['board'] = offline.ref_for(board_path, rig_path.parent)
+            self._rig.metadata['profile'] = (self._profile_ref if Profile.is_preset(self._profile_ref)
+                                             else offline.ref_for(self._profile_ref, rig_path.parent))
+
+            self._rig.save(rig_path)
+
+            logger.info(f"[Coordinator] Saved calibration to {rig_path} (board: {board_path.name}).")
+
         except Exception as e:
             logger.error(f"[Coordinator] Failed to save calibration: {e}")

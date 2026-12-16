@@ -9,11 +9,13 @@ import numpy as np
 from PySide6.QtCore import Signal, Qt, Slot
 from PySide6.QtGui import QImage, QPixmap, QVector3D
 from PySide6.QtWidgets import (QHBoxLayout, QFrame, QVBoxLayout, QGroupBox, QGridLayout, QLabel,
-                               QComboBox, QPushButton, QSpinBox, QDoubleSpinBox, QFileDialog, QWidget)
+                               QComboBox, QPushButton, QSpinBox, QDoubleSpinBox, QFileDialog, QWidget,
+                               QCheckBox)
 from pyqtgraph.opengl import GLGridItem, GLViewWidget, GLScatterPlotItem, GLLinePlotItem, GLMeshItem
 from mokap.gui.style import *
 from mokap.gui.widgets import SharedBase
 from lucida.calibration import CharucoBoard, ChessBoard
+from lucida.calibration.profiles import PRESETS_DIR
 
 logger = logging.getLogger(__name__)
 
@@ -71,9 +73,12 @@ class Viewer3D(SharedBase):
         ])
 
         # Scale grid and frustum based on board dimensions
-        self._gridsize = self._mainwindow.board_params.diagonal * 3.0
+        self._gridsize = self._mainwindow.coordinator.board.diagonal * 3.0
 
         self._percamera_gl_items = {}
+        self._cam_styles = {}     # {cam_name: {placed: (face, edge, line colours)}}
+        self._cam_placed = {}     # style currently applied
+        self._cam_frustums = {}   # last uploaded frustum vertices (mesh normals and upload are the costly part)
         self.global_gl_items = {}
 
         self._init_ui()
@@ -85,17 +90,19 @@ class Viewer3D(SharedBase):
         """Internal signal wiring."""
 
         # Coordinator -> UI
-        self._mainwindow.coordinator.broadcast_stage.connect(self._on_stage_change)
-        self._mainwindow.coordinator.broadcast_reset.connect(self._reset_view)
+        self._mainwindow.coordinator.broadcast_board_changed.connect(self._on_board_changed)
         self._mainwindow.coordinator.broadcast_anchor_camera_changed.connect(self._update_anchor_dropdown_ui)
 
         self._mainwindow.multiview_worker.rig_transformed.connect(
             lambda: self._reset_view(preserve_orientation=True)
         )
+        self._mainwindow.multiview_worker.status.connect(self.multiview_status_label.setText)
+        self._mainwindow.multiview_worker.blocking.connect(self._on_multiview_blocking)
 
-        # UI -> Coordinator
-        self.calibration_stage_combo.currentIndexChanged.connect(self._mainwindow.coordinator.set_stage)
-        self.run_ba_button.clicked.connect(self._mainwindow.coordinator.trigger_refinement)
+        # (seed camera and Refine button are connected in _init_ui)
+        self.clear_mv_samples_button.clicked.connect(self._mainwindow.multiview_worker.clear_samples)
+        self.auto_refine_check.toggled.connect(self._mainwindow.multiview_worker.set_auto_refine)
+        self.profile_combo.currentTextChanged.connect(self._mainwindow.coordinator.set_profile)
 
     def _init_ui(self):
         main_layout = QHBoxLayout(self)
@@ -115,14 +122,6 @@ class Viewer3D(SharedBase):
         controls_group = QGroupBox("Controls")
         controls_layout = QGridLayout(controls_group)
 
-        controls_layout.addWidget(QLabel("Stage:"), 0, 0)
-        self.calibration_stage_combo = QComboBox()
-        self.calibration_stage_combo.addItems(['Intrinsics', 'Extrinsics'])
-        self.calibration_stage_combo.currentIndexChanged.connect(
-            self._mainwindow.coordinator.set_stage
-        )
-        controls_layout.addWidget(self.calibration_stage_combo, 0, 1)
-
         controls_layout.addWidget(QLabel("Seed camera:"), 1, 0)
         self.seed_camera_combo = QComboBox()
         self.seed_camera_combo.addItems(self._cameras_names)
@@ -131,10 +130,34 @@ class Viewer3D(SharedBase):
         )
         controls_layout.addWidget(self.seed_camera_combo, 1, 1)
 
+        controls_layout.addWidget(QLabel("Profile:"), 2, 0)
+        self.profile_combo = QComboBox()
+        self.profile_combo.setToolTip("Lucida calibration profile (thresholds, bounds, bundle adjustment settings).\n"
+                                      "Changing it drops the samples collected so far.")
+        current_ref = self._mainwindow.coordinator.profile_ref
+        presets = sorted(p.stem for p in PRESETS_DIR.glob('*.toml'))
+        self.profile_combo.addItems(presets if current_ref in presets else presets + [current_ref])
+        self.profile_combo.setCurrentText(current_ref)
+        controls_layout.addWidget(self.profile_combo, 2, 1)
+
         self.run_ba_button = QPushButton("Refine All")
+        self.run_ba_button.setToolTip("Bundle adjustment of every camera's pose and intrinsics.\n"
+                                      "Needs every camera placed (solid frustum in the 3D view).")
         self.run_ba_button.setStyleSheet(f"background-color: {col_darkgreen}; color: {col_white};")
-        self.run_ba_button.clicked.connect(self._mainwindow.coordinator.trigger_refinement)
-        controls_layout.addWidget(self.run_ba_button, 2, 0, 1, 2)
+        self.run_ba_button.clicked.connect(self._mainwindow.multiview_worker.trigger_refinement)
+        controls_layout.addWidget(self.run_ba_button, 3, 0, 1, 2)
+
+        self.clear_mv_samples_button = QPushButton("Clear multiview samples")
+        controls_layout.addWidget(self.clear_mv_samples_button, 4, 0, 1, 2)
+
+        self.auto_refine_check = QCheckBox("Refine automatically when ready")
+        self.auto_refine_check.setToolTip("Runs the first refinement as soon as every camera is placed.")
+        self.auto_refine_check.setChecked(True)
+        controls_layout.addWidget(self.auto_refine_check, 6, 0, 1, 2)
+
+        self.multiview_status_label = QLabel("")
+        self.multiview_status_label.setWordWrap(True)
+        controls_layout.addWidget(self.multiview_status_label, 5, 0, 1, 2)
 
         panel_layout.addWidget(controls_group)
 
@@ -169,7 +192,7 @@ class Viewer3D(SharedBase):
         grid_layout.addWidget(self.cols_spin)
         board_layout.addWidget(grid_widget, 1, 1)
 
-        board_layout.addWidget(QLabel("Square (cm):"), 2, 0)
+        board_layout.addWidget(QLabel("Square (mm):"), 2, 0)  # rig units are mm (rig.metadata['units'])
         self.sq_len_spin = QDoubleSpinBox()
         self.sq_len_spin.setRange(0.01, 1000.0)
         self.sq_len_spin.setDecimals(2)
@@ -229,9 +252,9 @@ class Viewer3D(SharedBase):
         io_layout.addWidget(self.save_calib_button)
 
         panel_layout.addWidget(io_group)
-
         panel_layout.addStretch()
-        self._refresh_board_ui(self._mainwindow.board_params)
+
+        self._refresh_board_ui(self._mainwindow.coordinator.board)
 
         monitor = self._mainwindow.selected_monitor
         size = min(monitor.height, monitor.width) // 2
@@ -239,9 +262,11 @@ class Viewer3D(SharedBase):
 
     def _create_gl_items(self):
         for cam_name in self._cameras_names:
+
             color = self._cam_colours_rgba_norm[cam_name]
             color_80 = (*color[:3], color[3] * 0.8)
             color_30 = (*color[:3], color[3] * 0.3)
+            color_50 = (*color[:3], color[3] * 0.5)
 
             items = {
                 'center': GLScatterPlotItem(pos=np.zeros((1, 3)), color=color, size=10),
@@ -254,22 +279,26 @@ class Viewer3D(SharedBase):
                     pos=np.zeros((2, 3)), color=color, width=2, antialias=self._antialiasing
                 ),
                 'detections': GLScatterPlotItem(
-                    pos=np.zeros((self._mainwindow.board_params.points_count, 3)), color=color, size=7, pxMode=True
-                )
+                    pos=np.zeros((self._mainwindow.coordinator.board.points_count, 3)), color=color, size=7, pxMode=True
+                ),
             }
+
+            # Placed: filled frustum. Not placed: dim outline
+            self._cam_styles[cam_name] = {True: (color_30, color_80, color), False: ((0, 0, 0, 0), color_50, color_50)}
 
             for item in items.values():
                 item.setVisible(False)
                 self.view.addItem(item)
+
             self._percamera_gl_items[cam_name] = items
 
         self.global_gl_items['board_3d'] = GLScatterPlotItem(
-            pos=np.zeros((self._mainwindow.board_params.points_count, 3)), color=(1, 0, 1, 0.9), size=8, pxMode=True
+            pos=np.zeros((self._mainwindow.coordinator.board.points_count, 3)), color=(1, 0, 1, 0.9), size=8, pxMode=True
         )
         self.global_gl_items['board_3d'].setVisible(False)
         self.view.addItem(self.global_gl_items['board_3d'])
 
-        # Extrinsics stage: outlines of the last few multiview-consensus board detections
+        # Outlines of the last few multiview-consensus board detections
         board_history_items = []
         for color in board_history_colors():
             item = GLLinePlotItem(
@@ -290,59 +319,60 @@ class Viewer3D(SharedBase):
 
     @Slot(dict)
     def update_3d_scene(self, scene_data: dict):
-        board_3d = scene_data.get('board_3d')
-        frustums_3d = scene_data.get('frustums_3d')
-        detections_3d = scene_data.get('detections_3d')
-        optical_axes_3d = scene_data.get('optical_axes_3d')
-        ready_mask = scene_data.get('ready_mask')
-
-        if frustums_3d is None or optical_axes_3d is None:
-            return
 
         for i, cam_name in enumerate(self._cameras_names):
             self._update_camera_gl_items(
-                cam_name, frustums_3d[i], optical_axes_3d[i],
-                detections_3d[i] if detections_3d else np.zeros((0, 3)),
-                ready_mask[i] if ready_mask is not None else False
+                cam_name, scene_data['frustums_3d'][i], scene_data['optical_axes_3d'][i],
+                scene_data['detections_3d'][i], scene_data['ready_mask'][i], scene_data['placed_mask'][i]
             )
 
-        board_plot = self.global_gl_items.get('board_3d')
+        board_3d = scene_data['board_3d']
+        board_plot = self.global_gl_items['board_3d']
+
         if board_3d is not None and board_3d.shape[0] > 0:
             board_plot.setData(pos=board_3d)
             board_plot.setVisible(True)
         else:
             board_plot.setVisible(False)
 
-        board_history_3d = scene_data.get('board_history_3d') or []
-        history_items = self.global_gl_items.get('board_history', [])
+        board_history_3d = scene_data['board_history_3d']
+        history_items = self.global_gl_items['board_history']
+
         for item, corners in zip(history_items, board_history_3d):
             loop = np.vstack((corners, corners[:1]))
             item.setData(pos=loop)
             item.setVisible(True)
+
         for item in history_items[len(board_history_3d):]:
             item.setVisible(False)
 
-    def _update_camera_gl_items(self, cam_name, frustum_points, optical_axis, detection_points, is_ready):
+    def _update_camera_gl_items(self, cam_name, frustum_points, optical_axis, detection_points, is_ready, is_placed):
+
         items = self._percamera_gl_items[cam_name]
-        cam_center = optical_axis[0]
 
-        should_show = is_ready
+        if self._cam_placed.get(cam_name) != is_placed:
+            face, edge, line = self._cam_styles[cam_name][is_placed]
+            items['frustum_mesh'].setColor(face)
+            items['frustum_mesh'].opts['edgeColor'] = edge
+            # Per-vertex arrays: pyqtgraph 0.14 crashes uploading a tuple colour if a colour upload is pending
+            items['optical_axis'].setData(color=np.tile(np.asarray(line, dtype=np.float32), (2, 1)))
+            items['center'].setData(color=np.asarray([line], dtype=np.float32))
+            self._cam_placed[cam_name] = is_placed
 
-        items['frustum_mesh'].setVisible(should_show)
-        items['optical_axis'].setVisible(should_show)
+        for key in ('frustum_mesh', 'optical_axis', 'center'):
+            items[key].setVisible(is_ready)
 
-        # Only draw the centre dot if it's visible
-        items['center'].setVisible(should_show)
-
-        if should_show:
-            items['center'].setData(pos=cam_center[None, :])
-
-        if not should_show:
+        if not is_ready:
             items['detections'].setVisible(False)
             return
 
-        items['frustum_mesh'].setMeshData(vertexes=frustum_points, faces=self._frustum_faces)
-        items['optical_axis'].setData(pos=optical_axis)
+        last = self._cam_frustums.get(cam_name)
+        if last is None or not np.array_equal(last, frustum_points):
+            items['frustum_mesh'].setMeshData(vertexes=frustum_points, faces=self._frustum_faces)
+            items['center'].setData(pos=optical_axis[:1])
+            items['optical_axis'].setData(pos=optical_axis)
+            self._cam_frustums[cam_name] = frustum_points
+
         items['detections'].setData(pos=detection_points)
         items['detections'].setVisible(detection_points.shape[0] > 0)
 
@@ -358,7 +388,7 @@ class Viewer3D(SharedBase):
 
         try:
             if board_class == CharucoBoard:
-                return CharucoBoard(
+                fields = dict(
                     rows=self.rows_spin.value(),
                     cols=self.cols_spin.value(),
                     square_length=self.sq_len_spin.value(),
@@ -366,17 +396,35 @@ class Viewer3D(SharedBase):
                     margin=self.margin_spin.value(),
                     padding=self.padding_spin.value()
                 )
+
+                # Settings of current board that are not in the panel
+                current = self._mainwindow.coordinator.board.to_dict()
+
+                fields.update({k: current[k] for k in ('legacy', 'first_id') if k in current})
+                if all(current.get(k) == fields[k] for k in ('square_length', 'marker_size', 'margin', 'padding')):
+                    fields['marker_length'] = current.get('marker_length')
+
+                return CharucoBoard(**fields)
+
             elif board_class == ChessBoard:
                 return ChessBoard(
-                    rows=self.rows_spin.value(), cols=self.cols_spin.value(),
+                    rows=self.rows_spin.value(),
+                    cols=self.cols_spin.value(),
                     square_length=self.sq_len_spin.value()
                 )
+
             else:
                 raise AttributeError(f"Board type {board_class} is not supported")
 
         except Exception as e:
             logger.error(f"Failed to create board: {e}")
             return None
+
+    @Slot(object)
+    def _on_board_changed(self, board):
+        """Edited here, or loaded with a calibration."""
+        self._refresh_board_ui(board)
+        self._reset_view(preserve_orientation=True)
 
     @Slot()
     def _on_board_field_changed(self):
@@ -441,12 +489,11 @@ class Viewer3D(SharedBase):
             self.edit_board_button.setStyleSheet("")
             new_board = self._create_board()
             if new_board:
-                self._mainwindow.board_params = new_board
                 self._mainwindow.coordinator.update_board(new_board)
 
     @Slot()
     def _on_print_board(self):
-        board = self._mainwindow.board_params
+        board = self._mainwindow.coordinator.board
         name = f'{type(board).__name__}_{board.rows}x{board.cols}.svg'
         file_path, _ = QFileDialog.getSaveFileName(
             self, "Save Printable Board", str(Path.home() / name), "SVG Files (*.svg)"
@@ -460,16 +507,10 @@ class Viewer3D(SharedBase):
             except Exception as e:
                 logger.error(f"Failed to save board: {e}")
 
-    @Slot(int)
-    def _on_stage_change(self, stage: int):
-
-        self.calibration_stage_combo.blockSignals(True)
-        self.calibration_stage_combo.setCurrentIndex(stage)
-        self.calibration_stage_combo.blockSignals(False)
-
-        # Hide the board initially when switching stages until detected or solved
-        if 'board_3d' in self.global_gl_items:
-            self.global_gl_items['board_3d'].setVisible(False)
+    @Slot(bool)
+    def _on_multiview_blocking(self, is_blocking: bool):
+        self.run_ba_button.setEnabled(not is_blocking)
+        self.run_ba_button.setText("Refining..." if is_blocking else "Refine All")
 
     @Slot()
     def _reset_view(self, preserve_orientation: bool = False):
@@ -504,14 +545,8 @@ class Viewer3D(SharedBase):
 
     @Slot()
     def _on_load_clicked(self):
-        file_path, _ = QFileDialog.getOpenFileName(
-            self, "Load Calibration",
-            self._mainwindow.get_calib_import_dir(),
-            "TOML Files (*.toml)"
-        )
-
+        file_path = self._mainwindow.ask_calibration_file(self, "Load Calibration")
         if file_path:
-            self._mainwindow.set_calib_import_dir(file_path)
             self._mainwindow.coordinator.load_calibration(file_path)
 
     @Slot()

@@ -3,6 +3,7 @@ Live video view windows for Recording and Calibration modes.
 """
 import logging
 from collections import deque
+import cv2
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import Qt, Slot, Signal, QThread, QEvent
@@ -10,7 +11,7 @@ from PySide6.QtWidgets import (QHBoxLayout, QWidget, QVBoxLayout, QGroupBox, QLa
                                QCheckBox, QPushButton, QFileDialog, QGraphicsRectItem, QGraphicsItemGroup, QSizePolicy)
 from mokap.utils import pretty_microseconds
 from mokap.gui.style import *
-from mokap.gui.widgets import VideoWindowBase, FastImageItem
+from mokap.gui.widgets import VideoWindowBase, FastImageItem, CALIB_PROCESSING_FPS
 from mokap.gui.workers import DetectorWorker, MonocularWorker
 
 logger = logging.getLogger(__name__)
@@ -452,14 +453,6 @@ class RecordingVideoWindow(VideoWindowBase):
     # Display update
 
     def _annotate_frame(self):
-        """Copy the frame to the display buffer and update the magnifier if visible."""
-        if self._latest_frame is None:
-            return
-
-        # Copy raw frame to display buffer
-        np.copyto(self._latest_display_frame, self._latest_frame)
-        self._latest_frame = None  # and mark it as consumed
-
         if not self.magnifier_group.isVisible():
             return
 
@@ -523,6 +516,9 @@ class CalibrationVideoWindow(VideoWindowBase):
     # Signal to send frames to the detector
     frame_ready = Signal(np.ndarray, int)
 
+    # To load intrinsics in the calibration worker's thread
+    load_requested = Signal(str)
+
     def __init__(self, hw_cam, main_window_ref, board_params):
         super().__init__(hw_cam, main_window_ref)
 
@@ -531,14 +527,11 @@ class CalibrationVideoWindow(VideoWindowBase):
         self.historical_errors_data = []
         self._error_plot_autoranged = False  # tracks Y-range mode
 
-        # Data stores for overlays
-        self.latest_detected_points = np.zeros((0, 2))
-        self.latest_reprojected_points = np.zeros((0, 2))
-        self.latest_detected_ids = np.array([])
+        self._nb_detected = 0
 
         self._warned_no_sync_index = False
+        self._last_dispatched_idx = None
 
-        # Lucida CameraModel from the shared rig (for calibration parameters)
         self._cam = self._mainwindow.rig[self._hw_cam_name]
 
         # Detector (CPU-heavy, separate thread)
@@ -547,8 +540,15 @@ class CalibrationVideoWindow(VideoWindowBase):
         self._detector.moveToThread(self._detector_thread)
         self._detector_busy = False
 
-        # Calibration worker (stateful, separate thread)
-        self._worker = MonocularWorker(self._cam, board_params)
+        # Calibration worker
+        self._worker = MonocularWorker(
+            camera_model=self._cam,
+            calibration_board=board_params,
+            profile=self._mainwindow.coordinator.profile,
+            rig_refined=self._mainwindow.coordinator.rig_refined
+        )
+
+        self._stats_html = ''
         self._worker_thread = QThread()
         self._worker.moveToThread(self._worker_thread)
         self._worker_blocking = False
@@ -568,7 +568,9 @@ class CalibrationVideoWindow(VideoWindowBase):
         self._worker.intrinsics_updated.connect(self._on_intrinsics_updated)
         self._worker.pose_updated.connect(self._on_pose_updated)
         self._worker.blocking.connect(self._on_worker_blocking)
-        self._worker.stage_changed.connect(self._on_stage_changed)
+        self._worker.rig_refined_changed.connect(self._on_rig_refined_changed)
+        self._worker.loaded.connect(self._on_intrinsics_loaded)
+        self.load_requested.connect(self._worker.load_intrinsics)
 
         # Start threads
         self._detector_thread.start()
@@ -578,6 +580,7 @@ class CalibrationVideoWindow(VideoWindowBase):
         self._init_common_ui()
         self._init_specific_ui()
         self.auto_size()
+        self._on_rig_refined_changed(self._worker.rig_refined)
 
         # Start timers
         self._start_timers()
@@ -627,7 +630,7 @@ class CalibrationVideoWindow(VideoWindowBase):
         )
         self.view_box.addItem(self.detection_points_item)
 
-        # Extrinsics-stage: outlines of the last few multiview-consensus board detections
+        # Outlines of the last few multiview-consensus board detections (cameras placed in the rig)
         self.board_history_items = []
         for color in board_history_colors():
             item = pg.PlotDataItem(pen=pg.mkPen(color=color, width=2), connect='all')
@@ -652,9 +655,7 @@ class CalibrationVideoWindow(VideoWindowBase):
 
         self.auto_sample_check = QCheckBox("Sample automatically")
         self.auto_sample_check.setChecked(True)
-        self.auto_sample_check.stateChanged.connect(
-            lambda state: self._worker.set_auto_sample(state == Qt.Checked)
-        )
+        self.auto_sample_check.toggled.connect(self._worker.set_auto_sample)
         sampling_layout.addWidget(self.auto_sample_check)
 
         sample_btns = QWidget()
@@ -675,9 +676,7 @@ class CalibrationVideoWindow(VideoWindowBase):
 
         self.auto_compute_check = QCheckBox("Compute intrinsics automatically")
         self.auto_compute_check.setChecked(True)
-        self.auto_compute_check.stateChanged.connect(
-            lambda state: self._worker.set_auto_compute(state == Qt.Checked)
-        )
+        self.auto_compute_check.toggled.connect(self._worker.set_auto_compute)
         sampling_layout.addWidget(self.auto_compute_check)
 
         intrinsics_btns = QWidget()
@@ -733,6 +732,7 @@ class CalibrationVideoWindow(VideoWindowBase):
         self.load_save_message = QLabel("")
         self.load_save_message.setMaximumWidth(180)
         self.load_save_message.setWordWrap(True)
+        self._worker.status.connect(self.load_save_message.setText)
         io_layout.addWidget(self.load_save_message)
 
         layout.addWidget(io_group)
@@ -751,53 +751,33 @@ class CalibrationVideoWindow(VideoWindowBase):
 
     # Frame processing
 
-    def _send_frame_for_processing(self):
-        """Send frame to detector thread if pipeline is ready."""
+    def _annotate_frame(self):
+        """
+        Send the frame to the detector if it is idle.
+        Only sync indices on a common stride (about CALIB_PROCESSING_FPS) so that all cameras send the same frames.
+        """
         if self._detector_busy or self._worker_blocking:
             return
 
-        if self._latest_frame is not None:
-            # 'sync_index' is the per-frame index that is comparable across cameras
-            # (the hardware 'frame_number' is a per-camera counter that drifts on dropped frames)
-            frame_idx = self._current_frame_data.get('sync_index')
-            if frame_idx is None:
-                frame_idx = self._current_frame_data.get('frame_number', 0)
-                if not self._warned_no_sync_index:
-                    logger.warning(f"[{self.name}] No sync_index in frame metadata, falling back to per-camera "
-                                   f"frame_number. Multiview calibration needs a valid system framerate to sync.")
-                    self._warned_no_sync_index = True
-            self._detector_busy = True
-            self.frame_ready.emit(self._latest_frame, frame_idx)
+        frame_idx = self._current_frame_data.get('sync_index')
 
-    def _annotate_frame(self):
-        """Draw calibration overlays on display buffer."""
-        if self._latest_frame is None:
-            return
+        if frame_idx is not None:
+            fps = self._mainwindow.controller.framerate or CALIB_PROCESSING_FPS
+            stride = max(1, round(fps / CALIB_PROCESSING_FPS))
+            if frame_idx == self._last_dispatched_idx or frame_idx % stride != 0:
+                return
 
-        np.copyto(self._latest_display_frame, self._latest_frame)
-        self._latest_frame = None
-
-        if self._worker_blocking:
-            self.computing_text.setVisible(True)
-            return
         else:
-            self.computing_text.setVisible(False)
+            frame_idx = self._current_frame_data.get('frame_number', 0)
+            if not self._warned_no_sync_index:
+                logger.warning(f"[{self.name}] No sync_index in the frames: the cameras may not be synchronised.")
+                self._warned_no_sync_index = True
 
-        # Detection points
-        if self.latest_detected_points.shape[0] > 0:
-            self.detection_points_item.setData(pos=self.latest_detected_points)
-        else:
-            self.detection_points_item.clear()
+        self._last_dispatched_idx = frame_idx
+        self._detector_busy = True
 
-        # Reprojection points
-        if self.latest_reprojected_points.shape[0] > 0:
-            points = self.latest_reprojected_points
-            self.reprojection_points_item.setData(pos=points[:-4])
-            perimeter = np.vstack((points[-4:, :], points[-4, :]))
-            self.perimeter_item.setData(x=perimeter[:, 0], y=perimeter[:, 1])
-        else:
-            self.reprojection_points_item.clear()
-            self.perimeter_item.clear()
+        # (copy for the detector which works in grayscale anyway)
+        self.frame_ready.emit(cv2.cvtColor(self._latest_display_frame, cv2.COLOR_BGR2GRAY), frame_idx)
 
     # Signal handlers
 
@@ -807,14 +787,20 @@ class CalibrationVideoWindow(VideoWindowBase):
 
     @Slot()
     def _on_detection_updated(self):
-        det = self._worker.latest_detection
 
-        if det is not None and det.valid:
-            self.latest_detected_points = det.detected_points
-            self.latest_detected_ids = det.detected_ids
+        det = self._worker.latest_detection
+        points = det.detected_points if det is not None and det.valid else np.zeros((0, 2))
+
+        self._nb_detected = len(points)
+
+        if self._nb_detected:
+            self.detection_points_item.setData(pos=points)
         else:
-            self.latest_detected_points = np.zeros((0, 2))
-            self.latest_detected_ids = np.array([])
+            self.detection_points_item.clear()
+            self.reprojection_points_item.clear()
+            self.perimeter_item.clear()
+
+        self._refresh_stats()
 
     @Slot()
     def _on_coverage_updated(self):
@@ -831,20 +817,46 @@ class CalibrationVideoWindow(VideoWindowBase):
         else:
             self.coverage_overlay_item.clear()
 
+        self._refresh_stats()
+
+    def _refresh_stats(self):
+        tool = self._worker.tool
+        cam = self._cam
+
+        if not cam.intrinsics.is_set:
+            intrinsics = "none yet"
+        elif self._worker.rig_refined:
+            intrinsics = "refined with the rig"
+        elif cam.intrinsics.rms is not None:
+            intrinsics = f"solved (RMS {cam.intrinsics.rms:.2f} px)"
+        else:
+            intrinsics = "rough (not solved yet)"
+
+        anchor = self._mainwindow.rig.anchor_camera
+        if anchor is not None and anchor.name == cam.name:
+            pose = "anchor"
+        else:
+            pose = "placed" if cam.extrinsics.is_set else "not placed"
+
         stats_html = f"""
             <div style='font-family: sans-serif; font-size: 12pt; padding: 6px;'>
-            Points: {self.latest_detected_points.shape[0]}<br>
+            Intrinsics: {intrinsics}<br>
+            Pose: {pose}<br>
+            Points: {self._nb_detected}<br>
             Coverage: {tool.current_coverage:.1f} %<br>
             Samples: {tool.sample_count}
             </div>
         """
-        self.stats_text.setHtml(stats_html)
+        if stats_html != self._stats_html:
+            self._stats_html = stats_html
+            self.stats_text.setHtml(stats_html)
 
     @Slot()
     def _on_intrinsics_updated(self):
+        self._refresh_stats()
         cam = self._cam
 
-        with cam.intrinsics.locked():
+        with cam.locked():
             rms_per_view = cam.intrinsics.stats.get('rms_per_view', [])
 
         if not rms_per_view:
@@ -873,20 +885,20 @@ class CalibrationVideoWindow(VideoWindowBase):
             beam=0.5  # width of the error bar cap
         )
 
-        self.load_save_message.setText(f"Intrinsics updated.\nMean err: {mean_error:.3f} px")
+    @Slot(object)
+    def _on_pose_updated(self, reprojection: tuple):
 
-    @Slot()
-    def _on_pose_updated(self):
-        reprojected = self._worker.tool.reproject()
-        if reprojected is not None:
-            self.latest_reprojected_points = reprojected
+        inner, corners, current_rms = reprojection
+
+        self.reprojection_points_item.setData(pos=inner)
+
+        if np.isfinite(corners).all():
+            perimeter = np.vstack((corners, corners[:1]))
+            self.perimeter_item.setData(x=perimeter[:, 0], y=perimeter[:, 1])
         else:
-            self.latest_reprojected_points = np.zeros((0, 2))
+            self.perimeter_item.clear()
 
-        # estimate_pose() computed this and stored it on cam.extrinsics
-        current_rms = self._cam.extrinsics.rms
-
-        if current_rms is not None and self._worker.tool.pose_valid:
+        if np.isfinite(current_rms):
             self.live_error_deque.append(current_rms)
             self.live_error_curve.setData(np.array(self.live_error_deque))
 
@@ -904,38 +916,23 @@ class CalibrationVideoWindow(VideoWindowBase):
         self._worker_blocking = is_blocking
         self.computing_text.setVisible(is_blocking)
 
-    @Slot(int)
-    def _on_stage_changed(self, stage: int):
-        is_intrinsics = (stage == 0)
+    @Slot(bool)
+    def _on_rig_refined_changed(self, refined: bool):
 
-        self.auto_sample_check.setEnabled(is_intrinsics)
-        self.auto_compute_check.setEnabled(is_intrinsics)
-        self.sample_button.setEnabled(is_intrinsics)
-        self.clear_samples_button.setEnabled(is_intrinsics)
-        self.compute_intrinsics_button.setEnabled(is_intrinsics)
+        self.auto_compute_check.setEnabled(not refined)
+        self.compute_intrinsics_button.setEnabled(not refined)
 
-        if not is_intrinsics:
-            self.auto_sample_check.setChecked(False)
-            self.auto_compute_check.setChecked(False)
+        tip = "Refined with the rig: 'Clear intrinsics' to solve this camera alone." if refined else ""
+        self.auto_compute_check.setToolTip(tip)
+        self.compute_intrinsics_button.setToolTip(tip)
 
-        # MonocularWorker stops updating the coverage/reprojection overlays outside Stage 0,
-        # so hide and clear them
-        self.coverage_overlay_item.setVisible(is_intrinsics)
-        self.reprojection_points_item.setVisible(is_intrinsics)
-        self.perimeter_item.setVisible(is_intrinsics)
-        if is_intrinsics:
-            self.coverage_overlay_item.clear()
-            self.reprojection_points_item.clear()
-            self.perimeter_item.clear()
-        else:
-            for item in self.board_history_items:
-                item.clear()
-                item.hide()
+        self._refresh_stats()
 
     @Slot(dict)
     def _on_board_history_updated(self, history_by_camera: dict):
         """history_by_camera: {camera_name: [(4, 2) array, ...]}, oldest -> newest."""
         points = history_by_camera.get(self._hw_cam_name, [])
+        self._refresh_stats()   # 'placed' follows the multiview tool
 
         for item, corners in zip(self.board_history_items, points):
             valid = corners is not None and np.isfinite(corners).all()
@@ -959,22 +956,26 @@ class CalibrationVideoWindow(VideoWindowBase):
         )
 
         if file_path:
-            self._worker.save_intrinsics(file_path)
-            self.load_save_message.setText(f"Saved to\n{Path(file_path).name}")
+            try:
+                self._cam.save(file_path)
+                self.load_save_message.setText(f"Saved to\n{Path(file_path).name}")
+            except Exception as e:
+                logger.error(f"[{self.name}] Failed to save intrinsics: {e}")
+                self.load_save_message.setText(f"Not saved: {e}")
 
     def _on_load_parameters(self):
         """Load intrinsics from file."""
-        file_path, _ = QFileDialog.getOpenFileName(
-            self, "Load Intrinsics",
-            self._mainwindow.get_calib_import_dir(),
-            "TOML Files (*.toml)"
-        )
-
+        file_path = self._mainwindow.ask_calibration_file(self, "Load Intrinsics")
         if file_path:
-            self._mainwindow.set_calib_import_dir(file_path)
-            self._on_clear_intrinsics()
-            self._worker.load_intrinsics(file_path)
-            self.load_save_message.setText(f"Loading from\n{Path(file_path).name}")
+            self.load_requested.emit(file_path)
+
+    @Slot(str)
+    def _on_intrinsics_loaded(self, file_path: str):
+        self._on_clear_intrinsics()
+        self._on_parameters_loaded()
+        self._on_intrinsics_updated()
+        self._on_coverage_updated()     # samples are kept
+        self.load_save_message.setText(f"Loaded from\n{Path(file_path).name}")
 
     @Slot()
     def _on_parameters_loaded(self):
@@ -999,8 +1000,7 @@ class CalibrationVideoWindow(VideoWindowBase):
 
         self.historical_error_bars.setData(x=np.array([]), y=np.array([]))
 
-        self.latest_detected_points = np.zeros((0, 2))
-        self.latest_reprojected_points = np.zeros((0, 2))
+        self._nb_detected = 0
 
         self.detection_points_item.clear()
         self.reprojection_points_item.clear()
@@ -1009,6 +1009,7 @@ class CalibrationVideoWindow(VideoWindowBase):
 
         self.load_save_message.setText('')
         self.stats_text.setHtml('')
+        self._stats_html = ''
 
     # Cleanup
 

@@ -21,6 +21,13 @@ save_format: mp4          # or 'png', 'jpg', 'bmp', 'tiff'
 save_quality: 90          # 0-100 scale (only for images, ignored in video encoding)
 frame_buffer_size: 500    # max number of frames to buffer in RAM (per camera)
 
+# [ Calibration board ]
+board_file: board.toml
+calibration_file: camera_rig.toml
+# Lucida calibration profile: a preset ('macro' for this exact high-mag rig, or 'generic' for most lenses)
+# or the path to a custom profile TOML
+calibration_profile: macro
+
 # [ Hardware trigger parameters ]
 # You can use a Raspberry Pi
 trigger:

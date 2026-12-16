@@ -20,3 +20,9 @@ console_handler.setFormatter(formatter)
 
 logger.addHandler(console_handler)
 # logger.addHandler(file_handler)
+
+import os as _os
+lucida_logger = logging.getLogger('lucida')
+lucida_logger.setLevel(_os.environ.get('MOKAP_LUCIDA_LOG', 'INFO').upper())
+lucida_logger.addHandler(console_handler)
+lucida_logger.propagate = False

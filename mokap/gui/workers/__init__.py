@@ -1,13 +1,23 @@
-from dataclasses import dataclass
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Optional, Tuple
+import numpy as np
 from lucida.calibration import Detection
+
+SOLVE_LOCK = threading.Lock()
+
 
 @dataclass
 class IndexedDetection(Detection):
-    """
-    Extends Lucida's Detection to include frame index for the GUI workers.
-    """
+    """Detection with its camera, shared frame index and board pose (T_b2c, rms) if solved."""
     frame_idx: int = 0
+    cam_name: str = ''
+    pose: Optional[Tuple[np.ndarray, float]] = None
+    time: float = field(default_factory=time.monotonic)
 
+
+from .board_refiner import BoardRefiner
 from .coordinator import CalibrationCoordinator
 from .detector_worker import DetectorWorker
 from .monocular_worker import MonocularWorker

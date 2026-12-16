@@ -7,7 +7,7 @@ VideoWindowBase: Base for camera video windows with frame consumption and displa
 import logging
 import time
 from threading import Thread
-from typing import Optional
+from typing import Optional, Tuple
 import cv2
 import numpy as np
 from PySide6.QtCore import Qt, QTimer, QRectF
@@ -15,7 +15,7 @@ from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QGroupBox, QGraphicsObject, QSizePolicy
 import pyqtgraph as pg
 from mokap.gui.style import *
-from mokap.gui.widgets import UI_UPDATE_FPS, DISPLAY_FPS, CALIB_PROCESSING_FPS
+from mokap.gui.widgets import UI_UPDATE_FPS, DISPLAY_FPS
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +71,7 @@ class SharedBase(QWidget):
 
     def __init__(self, main_window_ref):
         super().__init__()
+
         self._force_destroy = False  # whether we only hide or destroy the window
         self.setAttribute(Qt.WA_DeleteOnClose, True)  # force PySide to destroy the windows on mode change
 
@@ -102,15 +103,11 @@ class VideoWindowBase(SharedBase):
 
     Provides:
     - Frame consumption from hardware camera (background thread)
-    - Display updates (timer-driven)
-    - Processing hook for subclasses (timer-driven)
+    - Display updates (timer-driven), with an _annotate_frame() hook
     - Common UI elements (info panel, control panel)
     - Pause/resume functionality
 
-    Subclasses must implement:
-    - _init_specific_ui(): Create mode-specific UI elements
-    - _send_frame_for_processing(): Send frames to processing pipeline (optional)
-    - _pause_worker() / _resume_worker(): Pause/resume processing (if has workers)
+    Subclasses implement _init_specific_ui(), and _pause_worker() / _resume_worker() if they have workers.
     """
 
     def __init__(self, hw_cam, main_window_ref):
@@ -130,26 +127,21 @@ class VideoWindowBase(SharedBase):
         self._source_height = img_h
         self._source_width = img_w
 
-        self._latest_frame: Optional[np.ndarray] = None  # from the consumer thread; None if nothing new
+        self._published: Optional[Tuple[np.ndarray, dict]] = None
 
-        # Copied from _latest_frame at the start of each update cycle, so we can annotate it
-        # without the consumer thread overwriting it mid-draw
         self._latest_display_frame = np.zeros((self._source_height, self._source_width, 3), dtype=np.uint8)
+        self._current_frame_data = {}
 
         self._video_initialised = False
-        self._current_frame_data = {}
         self._warning = False
         self._last_polled_values = {}
         self._last_polled_ranges = {}
 
-        self.timer_display = QTimer(self)  # video display (updates the QImage)
+        self.timer_display = QTimer(self)
         self.timer_display.timeout.connect(self._update_display)
 
-        self.timer_processing = QTimer(self)  # calibration processing
-        self.timer_processing.timeout.connect(self._send_frame_for_processing)
-
-        # Mirrors window visibility but safe to read from the consumer thread (isVisible() isn't -
-        # Qt widget state belongs to the GUI thread). Hidden windows skip the colour conversion.
+        # Mirrors window visibility but safe to read from the consumer thread (isVisible() isn't).
+        # Hidden windows skip the colour conversion.
         self._display_active = True
 
         # Plain Thread, not QThread: consumes frames from the controller's queue
@@ -157,20 +149,15 @@ class VideoWindowBase(SharedBase):
         self._frame_consumer = Thread(target=self._consume_frames_loop)
         self._frame_consumer.start()
 
-    def _start_timers(self,
-                      video_display_frequency=DISPLAY_FPS,
-                      processing_frequency=CALIB_PROCESSING_FPS,
-                      ui_frequency=UI_UPDATE_FPS):
+    def _start_timers(self, video_display_frequency=DISPLAY_FPS, ui_frequency=UI_UPDATE_FPS):
 
         super()._start_timers(ui_frequency=ui_frequency)
 
         # Polling at 4 times the publish rate as the check is free when no new frame is waiting
         self.timer_display.start(int(1.0 / (video_display_frequency * 4) * 1000))
-        self.timer_processing.start(int(1.0 / processing_frequency * 1000))
 
     def _stop_timers(self):
         self.timer_display.stop()
-        self.timer_processing.stop()
         self.timer_slow.stop()
 
     # UI setup
@@ -179,6 +166,7 @@ class VideoWindowBase(SharedBase):
         """
         Creates all the UI elements that are common to all video window modes.
         """
+
         main_layout = QVBoxLayout(self)
         main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(0)
@@ -200,6 +188,14 @@ class VideoWindowBase(SharedBase):
 
         self.image_item = FastImageItem()
         self.view_box.addItem(self.image_item)
+
+        self.no_frames_label = QLabel(self.graphics_widget)
+        self.no_frames_label.setAlignment(Qt.AlignCenter)
+        self.no_frames_label.setWordWrap(True)
+        self.no_frames_label.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.no_frames_label.setStyleSheet(
+            "color: rgb(255, 0, 0); background-color: rgba(0, 0, 0, 160); font: bold 16pt; padding: 8px;")
+        self.no_frames_label.hide()
 
         main_layout.addWidget(self.video_container)
 
@@ -292,16 +288,10 @@ class VideoWindowBase(SharedBase):
         lock = controller._latest_frame_locks[self._hw_cam_idx]
         last_frame_id = -1
 
-        # Two pre-allocated buffers used alternately: the GUI thread copies the published one
-        # while we write the other, so neither a fresh ~5MB allocation per frame nor a torn
-        # half-written frame on screen
-        buffers = [np.empty((self._source_height, self._source_width, 3), dtype=np.uint8)
-                   for _ in range(2)]
-        buffer_idx = 0
+        # One on screen, one published, one to write into: the GUI displays published buffers without copying them
+        buffers = [np.empty((self._source_height, self._source_width, 3), dtype=np.uint8) for _ in range(3)]
 
         while self._consumer_thread_active:
-
-            bgr_frame = buffers[buffer_idx]
 
             # This sleep controls the display framerate and prevents this thread from consuming 100% CPU
             time.sleep(1.0 / DISPLAY_FPS)
@@ -323,6 +313,10 @@ class VideoWindowBase(SharedBase):
                         last_frame_id = current_frame_id
 
             if raw_frame is not None and frame_data is not None:
+                published = self._published
+                busy = (self._latest_display_frame, published[0] if published is not None else None)
+                bgr_frame = next(b for b in buffers if all(b is not u for u in busy))
+
                 pixel_format = frame_data.get('pixel_format') or self._fmt
 
                 try:
@@ -369,37 +363,25 @@ class VideoWindowBase(SharedBase):
                     logger.error(f"[{self.name}] OpenCV Error during color conversion: {e}")
                     bgr_frame[:] = (0, 0, 255)
 
-                self._latest_frame = bgr_frame
-                self._current_frame_data = frame_data
-                buffer_idx = 1 - buffer_idx
-
-    # Processing hook
-
-    def _send_frame_for_processing(self):
-        """
-        Hook: send frames to a processing pipeline, called by timer_processing at
-        CALIB_PROCESSING_FPS. Subclasses should check worker busy/blocking state first,
-        emit their own signal with the frame, and set their own busy flag. No-op by default.
-        """
-        pass
+                self._published = (bgr_frame, frame_data)
 
     # Display update
 
     def _annotate_frame(self):
-        """Hook: annotate the display frame before it's drawn. Default just copies it through."""
-        if self._latest_frame is not None:
-            np.copyto(self._latest_display_frame, self._latest_frame)
-            self._latest_frame = None  # mark as consumed for display
+        """Hook: called with a new _latest_display_frame / _current_frame_data before it's drawn."""
+        pass
 
     def _update_display(self):
-        """Main display updater, runs at a controlled rate for smooth video."""
-        if self._latest_frame is None:
+
+        published = self._published
+        if published is None:
             return
 
-        # Subclasses do their own thing
-        self._annotate_frame()
+        # On screen before unpublished: consumer must see this buffer as busy at all times
+        self._latest_display_frame, self._current_frame_data = published
+        self._published = None
 
-        # Update the image on the screen
+        self._annotate_frame()
         self.image_item.setImageData(self._latest_display_frame)
 
         # One-time setup to fit the image to the viewbox
@@ -408,10 +390,28 @@ class VideoWindowBase(SharedBase):
             self._video_initialised = True
 
     def _clear_display(self):
-        """Clears the video display to black and resets the initialisation flag."""
-        self._latest_display_frame.fill(0)
+        self._latest_display_frame = np.zeros_like(self._latest_display_frame)
         self.image_item.setImageData(self._latest_display_frame)
         self._video_initialised = False
+
+    def _update_no_frames_label(self):
+
+        controller = self._mainwindow.controller
+        silent = controller.silent_cameras[self._hw_cam_idx]
+
+        if silent:
+            text = "NO IMAGES RECEIVED"
+            if controller.recording:
+                text += "\nThis camera is NOT being recorded"
+            self.no_frames_label.setText(text)
+
+            w = self.graphics_widget.width()
+            h = self.graphics_widget.height()
+            label_h = self.no_frames_label.heightForWidth(w)
+
+            self.no_frames_label.setGeometry(0, max(0, h // 4 - label_h // 2), w, label_h)
+
+        self.no_frames_label.setVisible(silent)
 
     # Slow update (text, etc)
 
@@ -419,6 +419,8 @@ class VideoWindowBase(SharedBase):
 
         if not self.isVisible():
             return
+
+        self._update_no_frames_label()
 
         if self._mainwindow.controller.acquiring:
 
@@ -436,6 +438,7 @@ class VideoWindowBase(SharedBase):
 
         # Poll for parameter value changes (cheap, they are cached Python attributes)
         any_value_changed = False
+
         for param in params_to_poll:
             current_value = getattr(self._hw_camera, param)
             last_value = self._last_polled_values.get(param)
@@ -447,6 +450,7 @@ class VideoWindowBase(SharedBase):
 
         # Poll for parameter range changes, only when a value changed (or on first run)
         if any_value_changed or not self._last_polled_ranges:
+
             for param in params_to_poll:
                 current_range = getattr(self._hw_camera, f"{param}_range")
                 last_range = self._last_polled_ranges.get(param)
@@ -457,6 +461,7 @@ class VideoWindowBase(SharedBase):
 
         if self._mainwindow.controller.acquiring:
             h, w, _ = self._latest_display_frame.shape
+
             if w > 0:
                 scale = 100 / w
                 thumbnail_h = int(h * scale)
@@ -529,6 +534,7 @@ class VideoWindowBase(SharedBase):
 
             self._stop_timers()
             event.accept()
+
         else:
             # Just hide the window, don't destroy it
             event.ignore()
