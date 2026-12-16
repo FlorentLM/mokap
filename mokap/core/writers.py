@@ -69,8 +69,15 @@ class FrameWriter(ABC):
 
     INDEX_FIELDS = ('trigger_index', 'frame_number', 'timestamp', 'sync_index')
 
-    def __init__(self, filepath: Union[Path, str], pixel_format: str, width: int, height: int, framerate: float,
-                 cam_name: str):
+    def __init__(self,
+            filepath: Union[Path, str],
+            pixel_format: str,
+            width: int,
+            height: int,
+            framerate: float,
+            cam_name: str
+        ):
+
         self.filepath = Path(filepath)
         self.pixel_format = pixel_format
         self.width = width
@@ -136,63 +143,69 @@ class ImageSequenceWriter(FrameWriter):
     """
 
     def __init__(self, folder: Union[Path, str], ext: str, quality: int, **kwargs):
-        # The filepath for the base class is the folder itself
         super().__init__(folder, **kwargs)
 
         self.ext = ext.lstrip('.').lower()
         self.quality = int(quality)
         self._imwrite_params = []
 
-        # Store the specific parameters for metadata logging
+        # storing for metadata logging
         self._encoding_params = {
             'format': 'images',
             'extension': self.ext,
         }
 
-        # Determine if the chosen format supports 16-bit depth
         self._supports_16bit = self.ext in ('png', 'tif', 'tiff')
 
-        # Configure OpenCV save parameters based on extension and quality
         if self.ext in ('jpg', 'jpeg'):
-            # For JPEG, the quality parameter is a direct 0-100 scale
+            # For JPEG: quality is a direct 0-100 scale
+
             self._encoding_params['quality'] = int(self.quality)
             self._imwrite_params = [cv2.IMWRITE_JPEG_QUALITY, int(self.quality)]
 
         elif self.ext == 'png':
-            # For PNG the parameter is 'compression' (0-9)
-            # High quality (100) -> Low compression (1) -> Faster write, larger file.
-            # Low quality (0) -> High compression (9) -> Slower write, smaller file.
+            # For PNG: parameter is 'compression' (0-9)
+            #   High quality (100) -> Low compression (1) -> Faster write, larger file
+            #   Low quality (0) -> High compression (9) -> Slower write, smaller file
 
             compr_level = int(np.round(np.interp(self.quality, [0, 100], [9, 1])))
+
             self._encoding_params['compression'] = compr_level
             self._imwrite_params = [cv2.IMWRITE_PNG_COMPRESSION, compr_level]
+
             logger.info(f"ImageSequenceWriter: PNG quality {self.quality} mapped to compression level {compr_level}.")
 
         elif self.ext in ('tif', 'tiff'):
-            # For TIFF, simple choice
-            # High quality (>= 95): No compression. Fast, huge files, raw data.
-            # Lower quality (< 95): Use lossy JPEG compression inside the TIFF container.
+            # For TIFF:
+            #   High quality (>= 95): No compression. Fast, huge files, raw data.
+            #   Lower quality (< 95): Use lossy JPEG compression inside the TIFF container.
 
             if self.quality >= 95:
                 # value 1 for no compression (ZLIB would be 8)
+
                 self._imwrite_params = [cv2.IMWRITE_TIFF_COMPRESSION, 1]
                 self._encoding_params['lossless'] = True
-                logger.info(f"ImageSequenceWriter: TIFF quality {self.quality} >= 95."
-                            f" Using no compression.")
+
+                logger.info(
+                    f"ImageSequenceWriter: TIFF quality {self.quality} >= 95. Using no compression."
+                )
 
             else:
                 # JPEG compression (value 7) and pass the quality setting
                 self._imwrite_params = [cv2.IMWRITE_TIFF_COMPRESSION, 7, cv2.IMWRITE_JPEG_QUALITY, int(self.quality)]
+
                 self._encoding_params['lossless'] = False
                 self._encoding_params['quality'] = int(self.quality)
-                logger.info(f"ImageSequenceWriter: TIFF quality {self.quality} < 95."
-                            f" Using JPEG compression inside TIFF.")
+
+                logger.info(
+                    f"ImageSequenceWriter: TIFF quality {self.quality} < 95. Using JPEG compression inside TIFF."
+                )
 
         elif self.ext == 'bmp':
             self._encoding_params['lossless'] = True
-            logger.info(f"ImageSequenceWriter: BMP. Lossless.")
 
-        # Ensure output directory exists
+            logger.info(f"ImageSequenceWriter: BMP. Lossless encoding.")
+
         self.filepath.mkdir(parents=True, exist_ok=True)
 
     def _write_frame(self, frame: np.ndarray, frame_data: Dict[str, Any]):
@@ -207,14 +220,13 @@ class ImageSequenceWriter(FrameWriter):
                 raise IOError("cv2.imwrite() failed, check file path and permissions.")
 
         except Exception as e:
-            # Catch any potential PIL or OS error during saving
             logger.error(f"Failed to save frame {self.frame_count} to {image_path}: {e}")
 
-            # re-raising an error to prevent frame_count from being incremented in the parent write() method
+            # re-raising to prevent frame_count from being incremented in the parent write() method
             raise IOError(f"Disk write failed for frame {self.frame_count}") from e
 
     def close(self):
-        # For image sequences, nothing else to finalize
+        # For image sequences, nothing else to do
         super().close()
 
 
@@ -227,9 +239,15 @@ class FFmpegWriter(FrameWriter):
     _probe_results: Dict[tuple, Optional[str]] = {}  # test command -> error (None if it works)
     _probe_lock = threading.Lock()
 
-    def __init__(self, filepath: Union[Path, str], ffmpeg_path: Union[Path, str], params: Dict,
-                 use_gpu: bool, profile: Optional[str] = None, probe_only: bool = False, **kwargs):
-
+    def __init__(self,
+            filepath: Union[Path, str],
+            ffmpeg_path: Union[Path, str],
+            params: Dict,
+            use_gpu: bool,
+            profile: Optional[str] = None,
+            probe_only: bool = False,
+            **kwargs
+        ):
         super().__init__(filepath, **kwargs)
 
         self.proc: Optional[subprocess.Popen] = None
@@ -245,10 +263,8 @@ class FFmpegWriter(FrameWriter):
 
         self.ffmpeg_path = ffmpeg_path
 
-        # Keep last FFmpeg stderr lines around for diagnostics when something dies mid-recording
         self._stderr_tail: deque = deque(maxlen=30)
 
-        # Map camera format to FFmpeg input format
         input_format_map = {
             'Mono8': 'gray',
             'BayerRG8': 'bayer_rggb8',
@@ -266,11 +282,10 @@ class FFmpegWriter(FrameWriter):
         if not input_pixel_fmt:
             raise ValueError(f"Unsupported pixel_format '{self.pixel_format}' for FFmpegWriter.")
 
-        # Determine output format and encoder-specific setup
         high_bitdepth = self.pixel_format in ('Mono10', 'Mono12', 'Mono16')
 
         # An encoder being listed by ffmpeg doesn't mean it actually works on this machine
-        # (missing GPU, outdated driver, etc) so we try candidates in priority order and keep the first one that works
+        # (missing GPU, outdated driver, etc) so we try candidates in priority order
         candidates = self._get_priority_candidates(params, use_gpu, profile)
 
         success = False
@@ -281,6 +296,7 @@ class FFmpegWriter(FrameWriter):
             # With several GPU, order can change
             errors = []
             for gpu in range(4 if 'vulkan' in param_key else 1):
+
                 command = self._build_ffmpeg_command(
                     filepath=filepath,
                     param_key=param_key,
@@ -289,10 +305,12 @@ class FFmpegWriter(FrameWriter):
                     high_bitdepth=high_bitdepth,
                     vulkan_gpu=gpu,
                 )
+
                 error = self._probe_command(command)
                 if error is None:
                     break
                 errors.append(error)
+
             else:
                 error = errors[0]
 
@@ -339,6 +357,7 @@ class FFmpegWriter(FrameWriter):
                 logger.info(f"FFmpeg initialized for '{self.cam_name}' using profile '{param_key}'")
                 success = True
                 break
+
             else:
                 # crashed: remember why and try next candidate
                 try:
@@ -347,13 +366,16 @@ class FFmpegWriter(FrameWriter):
                 except Exception:
                     last_error = 'Unknown error'
 
-                logger.warning(f"FFmpeg profile '{param_key}' failed for '{self.cam_name}':"
-                               f" {last_error.splitlines()[-1]}")
+                logger.warning(
+                    f"FFmpeg profile '{param_key}' failed for '{self.cam_name}': {last_error.splitlines()[-1]}"
+                )
+
                 continue
 
         if not success:
             raise RuntimeError(
-                f"FFmpegWriter failed to start any viable encoder for '{self.cam_name}'. Last error: {last_error}")
+                f"FFmpegWriter failed to start any viable encoder for '{self.cam_name}'. Last error: {last_error}"
+            )
 
     def _get_priority_candidates(self, params: Dict, use_gpu: bool, profile: Optional[str]) -> List[str]:
         """
@@ -368,8 +390,9 @@ class FFmpegWriter(FrameWriter):
             if profile in params:
                 candidates.append(profile)
             else:
-                logger.warning(f"Requested FFmpeg profile '{profile}' not found in config's 'params' section."
-                               f" Falling back to auto-selection.")
+                logger.warning(
+                    f"Requested FFmpeg profile '{profile}' not found in config's 'params' section. Falling back to auto-selection."
+                )
 
         if use_gpu:
             ffmpeg_version = self._get_ffmpeg_version(self.ffmpeg_path)
@@ -402,6 +425,7 @@ class FFmpegWriter(FrameWriter):
             }
 
             for profile_key, encoder_name, min_version in PRIORITY_MAP.get(system, []):
+
                 if ffmpeg_version < min_version:
                     continue
                 if profile_key in params and encoder_name in available_encoders and profile_key not in candidates:
@@ -414,8 +438,14 @@ class FFmpegWriter(FrameWriter):
 
         return candidates
 
-    def _build_ffmpeg_command(self, filepath: Path, param_key: str, encoder_params_str: str,
-                              input_pixel_fmt: str, high_bitdepth: bool, vulkan_gpu: int = 0) -> List[str]:
+    def _build_ffmpeg_command(self,
+            filepath: Path,
+            param_key: str,
+            encoder_params_str: str,
+            input_pixel_fmt: str,
+            high_bitdepth: bool,
+            vulkan_gpu: int = 0
+        ) -> List[str]:
         """Build the complete FFmpeg command based on encoder type."""
 
         extra_input_args: List[str] = []
@@ -423,10 +453,8 @@ class FFmpegWriter(FrameWriter):
 
         is_cpu = param_key.startswith('cpu')
 
-        # Vulkan encoders need special handling
         if 'vulkan' in param_key:
-            # Vulkan requires hardware device initialization
-            # The filter chain handles format conversion
+            # Vulkan requires hardware device initialisation
             extra_input_args = ['-init_hw_device', f'vulkan=vk:{vulkan_gpu}', '-filter_hw_device', 'vk']
 
             # Camera formats (grayscale, Bayer, RGB) need to be converted to one that Vulkan can handle
@@ -584,7 +612,7 @@ class FFmpegWriter(FrameWriter):
                 ).decode('utf-8')
 
                 encoders = set()
-                # Parsing the output of ffmpeg -encoders
+                # Output of ffmpeg -encoders:
                 # Line format is like: ' V..... h264_nvenc   NVIDIA NVENC H.264 encoder (codec h264)'
                 for line in result.splitlines():
                     if "Encoders:" in line:
@@ -595,12 +623,16 @@ class FFmpegWriter(FrameWriter):
                         encoders.add(parts[1])
 
                 FFmpegWriter._available_encoders = encoders
+
                 logger.debug(f"Found encoders: {FFmpegWriter._available_encoders}")
+
                 return FFmpegWriter._available_encoders
 
             except (subprocess.CalledProcessError, FileNotFoundError) as e:
                 logger.error(f"Could not query FFmpeg for encoders: {e}")
+
                 FFmpegWriter._available_encoders = set()  # cache failure
+
                 return FFmpegWriter._available_encoders
 
     def _write_frame(self, frame: np.ndarray, frame_data: Dict[str, Any]):
@@ -611,10 +643,12 @@ class FFmpegWriter(FrameWriter):
 
             except (IOError, BrokenPipeError) as e:
 
-                # This can happen if FFmpeg closes unexpectedly
+                # FFmpeg closes unexpectedly?
                 logger.error(f"Failed to write to FFmpeg process for '{self.cam_name}': {e}")
+
                 if self._stderr_tail:
                     logger.error("Last FFmpeg output:\n" + '\n'.join(self._stderr_tail))
+
                 self.close()
                 raise IOError("FFmpeg process terminated unexpectedly.") from e
 
@@ -632,8 +666,7 @@ class FFmpegWriter(FrameWriter):
             # Process might already be dead, which is fine
             pass
 
-        # Wait for FFmpeg to finish writing the file. The remaining backlog can be large
-        # so a fixed deadline would kill a healthy encode, so keep waiting as long as the output file keeps growing
+        # The remaining backlog can be large
         stall_timeout = 10.0
         hard_cap = 300.0
         poll_interval = 0.5
@@ -646,6 +679,7 @@ class FFmpegWriter(FrameWriter):
             try:
                 self.proc.wait(timeout=poll_interval)
                 break  # exited cleanly
+
             except subprocess.TimeoutExpired:
                 pass
 
@@ -660,16 +694,21 @@ class FFmpegWriter(FrameWriter):
                 last_progress = now
 
             if now - last_progress > stall_timeout or now - start > hard_cap:
-                logger.warning(f"FFmpeg process for {self.cam_name} stopped making progress during close."
-                               f" Forcing termination.")
+                logger.warning(
+                    f"FFmpeg process for {self.cam_name} stopped making progress during close. Forcing termination."
+                )
+
                 try:
                     self.proc.terminate()
                     self.proc.wait(timeout=5)
+
                 except subprocess.TimeoutExpired:
                     self.proc.kill()
                     self.proc.wait()
+
                 except Exception:
                     pass
+
                 break
 
         self.proc = None
