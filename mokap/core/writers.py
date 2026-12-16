@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import shlex
 import platform
+import re
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -241,6 +242,7 @@ class FFmpegWriter(FrameWriter):
     _encoders_lock = threading.Lock()
     _probe_results: Dict[tuple, Optional[str]] = {}  # test command -> error (None if it works)
     _probe_lock = threading.Lock()
+    _warned: set = set()  # warnings already logged
 
     def __init__(self,
             filepath: Union[Path, str],
@@ -319,11 +321,12 @@ class FFmpegWriter(FrameWriter):
 
             if error is not None:
                 last_error = error
-                logger.warning(f"FFmpeg profile '{param_key}' does not work on this machine: {error.splitlines()[0]}")
+                self._warn_once(f"FFmpeg profile '{param_key}' does not work on this machine: "
+                                f"{re.sub(r' @ [0-9a-fx]+', '', error.splitlines()[0])}")
                 continue
 
             if 'vulkan' in param_key and self._get_ffmpeg_version(self.ffmpeg_path) >= self._VULKAN_BROKEN_SINCE:
-                logger.warning(
+                self._warn_once(
                     f"FFmpeg 9+ can produce corrupted videos with '{param_key}'. "
                     f"Use FFmpeg 8 or another profile, or double-check your videos."
                 )
@@ -548,6 +551,14 @@ class FFmpegWriter(FrameWriter):
 
             return FFmpegWriter._probe_results[key]
 
+    @classmethod
+    def _warn_once(cls, message: str):
+        with cls._probe_lock:
+            if message in cls._warned:
+                return
+            cls._warned.add(message)
+        logger.warning(message)
+
     def _drain_stderr(self, proc: subprocess.Popen):
         """
         Drain stderr to prevent buffer deadlock, keeps a tail of output for diagnostics.
@@ -581,7 +592,6 @@ class FFmpegWriter(FrameWriter):
                 ).decode('utf-8')
 
                 # Parse version from first line, e.g., "ffmpeg version 8.0.1-full_build ..."
-                import re
                 match = re.search(r'ffmpeg version n?(\d+)\.(\d+)(?:\.(\d+))?', result)
                 if match:
                     major = int(match.group(1))
