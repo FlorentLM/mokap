@@ -189,7 +189,12 @@ class BaslerCamera(GenICamCamera):
                 logger.warning(f"Camera {self.unique_id} stopped grabbing unexpectedly. Restarting engine.")
                 self._is_grabbing = False
                 # Next call to grab_frame will trigger StartGrabbing() above
-            raise TimeoutError(f'Grab timed out or failed: {e}') from e
+
+            if isinstance(e, geni.TimeoutException):
+                # pylon's message is a whole paragraph of reasons
+                raise TimeoutError(f'no image received in {timeout_ms / 1000:g} s') from e
+
+            raise TimeoutError(f'grab failed: {e}') from e
 
         except Exception as e:
             # Check if the camera stopped grabbing unexpectedly (e.g. buffer cancelled)

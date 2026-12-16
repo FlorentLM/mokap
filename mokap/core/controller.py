@@ -84,6 +84,7 @@ class CameraController:
         # shared state for the most recent frame protected by a lock
         self._latest_frames: List[Optional[Tuple[np.ndarray, Dict]]] = [None] * self.nb_cameras
         self._latest_frame_locks: List[Lock] = [Lock() for _ in self.cameras]
+        self._last_arrivals_ns: List[int] = [0] * self.nb_cameras
         self._writer_queues: List[Queue] = [Queue(maxsize=self.buffer_size) for _ in self.cameras]
 
         # Keep track of writer instances and their parameters to build final metadata
@@ -419,6 +420,7 @@ class CameraController:
 
         self._acquisition_start_ns = time.monotonic_ns()
         self._pulse_trackers = [PulseTracker() for _ in self.cameras]
+        self._last_arrivals_ns = [self._acquisition_start_ns] * self.nb_cameras
 
         if self.hardware_triggered:
             self._trigger_instance.start(self._framerate)
@@ -760,15 +762,19 @@ class CameraController:
         tracker = self._pulse_trackers[cam_idx]
         lock = self._latest_frame_locks[cam_idx]
 
-        cam.start_grabbing()
-
         while self._acquiring.is_set():
             try:
+                if not cam.is_grabbing:
+                    cam.start_grabbing()
+
                 frame, frame_data = cam.grab_frame(timeout_ms=2000)
 
                 if frame is not None:
-                    pulse = tracker.update(frame_data.get('frame_number'), frame_data.get('timestamp'),
-                                           time.monotonic_ns())
+
+                    arrival_ns = time.monotonic_ns()
+                    self._last_arrivals_ns[cam_idx] = arrival_ns
+
+                    pulse = tracker.update(frame_data.get('frame_number'), frame_data.get('timestamp'), arrival_ns)
                     frame_data['sync_index'] = self._compute_sync_index()
 
                     # Update the shared buffer for any other thread to read
@@ -780,7 +786,7 @@ class CameraController:
 
             except Exception as e:
                 if self._acquiring.is_set():
-                    logger.error(f"Grabber thread for {cam.name} failed: {e}")
+                    logger.error(f"Cam {cam.name}: {e}")
 
                     # Timeouts are expected/frequent (e.g. missed trigger pulse)
                     if not isinstance(e, TimeoutError):
@@ -1136,6 +1142,17 @@ class CameraController:
     def nb_lost_frames(self) -> Tuple[int, ...]:
         """Count of frames lost in the current (or last) session, per camera."""
         return tuple(d + m for d, m in zip(self._session_dropped, self._session_missed))
+
+    @property
+    def silent_cameras(self) -> Tuple[bool, ...]:
+
+        if not self.acquiring:
+            return (False,) * self.nb_cameras
+
+        timeout_ns = max(2.0, 3 / self._framerate if self._framerate else 0) * 1e9
+        now = time.monotonic_ns()
+
+        return tuple(now - t > timeout_ns for t in self._last_arrivals_ns)
 
     @property
     def nb_buffered_frames(self) -> Tuple[int, ...]:
