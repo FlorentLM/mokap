@@ -1,6 +1,7 @@
 import logging
 from pathlib import Path
 from typing import Optional, Union
+import numpy as np
 from PySide6.QtCore import QObject, Signal, Slot
 from lucida import CameraRig
 from lucida.calibration import CalibrationTarget, ChessBoard, CharucoBoard, Profile, offline
@@ -35,6 +36,7 @@ class CalibrationCoordinator(QObject):
         self._profile = profile
         self._profile_ref = profile_ref
         self._rig_refined = self._all_placed()
+        self._refined_points: Optional[np.ndarray] = None
 
         anchor = rig.anchor_camera  # a CameraModel or None (not a name)
         self._anchor_cam: Optional[str] = anchor.name if anchor is not None else None
@@ -79,6 +81,7 @@ class CalibrationCoordinator(QObject):
     def notify_refinement(self, kept: bool):
         if kept:
             self._rig_refined = True
+            self._refined_points = None     # the bundle adjustment's refined results are in the board
             self.broadcast_rig_refined.emit(True)
 
     # Board management
@@ -92,7 +95,19 @@ class CalibrationCoordinator(QObject):
         logger.info("[Coordinator] Board changed: samples cleared.")
 
         self._board = new_board
+        self._refined_points = None
         self.broadcast_board_changed.emit(new_board)
+
+    @Slot(object, object, object)
+    def on_board_refined(self, board: Union['ChessBoard', 'CharucoBoard'], profile: 'Profile', points: np.ndarray):
+        """
+        Remember the refined board points so that save_calibration() writes them in the board file.
+        (not set on self._board: they can only move within a tolerance, which must stay relative to the original board)
+        """
+        if self._rig_refined or board is not self._board or profile is not self._profile:
+            return
+
+        self._refined_points = points
 
     # Profile management
 
@@ -107,6 +122,7 @@ class CalibrationCoordinator(QObject):
 
         self._profile = profile
         self._profile_ref = str(name_or_path)
+        self._refined_points = None
 
         logger.info(f"[Coordinator] Calibration profile: '{profile.name}'")
 
@@ -180,6 +196,7 @@ class CalibrationCoordinator(QObject):
         """The rig has the loaded calibration."""
 
         self._anchor_cam = anchor_name or None
+        self._refined_points = None
         self.broadcast_parameters_loaded.emit()
 
         self._rig_refined = self._all_placed(self._anchor_cam)
@@ -195,7 +212,12 @@ class CalibrationCoordinator(QObject):
             rig_path = Path(file_path)
             board_path = rig_path.with_name(f"{rig_path.stem}_board.toml")
 
-            self._board.save(board_path)
+            board = self._board
+            if self._refined_points is not None:
+                board = board.copy()
+                board.object_points = self._refined_points
+
+            board.save(board_path)
 
             self._rig.metadata['board'] = offline.ref_for(board_path, rig_path.parent)
             self._rig.metadata['profile'] = (self._profile_ref if Profile.is_preset(self._profile_ref)
@@ -204,6 +226,9 @@ class CalibrationCoordinator(QObject):
             self._rig.save(rig_path)
 
             logger.info(f"[Coordinator] Saved calibration to {rig_path} (board: {board_path.name}).")
+
+            if len(self._rig) > 1 and not self._rig_refined:
+                logger.warning("[Coordinator] Saved without bundle adjustment.")
 
         except Exception as e:
             logger.error(f"[Coordinator] Failed to save calibration: {e}")

@@ -634,6 +634,7 @@ class MainControls(QMainWindow):
         self.board_refiner_thread = QThread()
         self.board_refiner.moveToThread(self.board_refiner_thread)
 
+        self.board_refiner.board_refined.connect(self.coordinator.on_board_refined)
         self.coordinator.broadcast_rig_refined.connect(self.board_refiner.reset)
         self.coordinator.broadcast_parameters_loaded.connect(self.board_refiner.reset)
         self.coordinator.broadcast_board_changed.connect(self.board_refiner.update_board)
