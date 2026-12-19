@@ -104,6 +104,9 @@ class CameraController:
 
         # Trigger pulses when recording starts and stops (None means immediately)
         self._pulse_trackers: List[PulseTracker] = [PulseTracker() for _ in self.cameras]
+        self._sync_lock = Lock()
+        self._sync_offsets: Optional[List[int]] = None      # sync_index - pulse count, per camera
+        self._sync_restarts: Optional[List[int]] = None     # The trackers' restarts when these were computed
         self._first_pulse: Optional[List[int]] = None
         self._recording_start = 0.0
         self._last_pulse: Optional[List[int]] = None
@@ -202,6 +205,8 @@ class CameraController:
             # Hardware trigger controls timing: update trigger if already running
             if self._acquiring.is_set() and self._trigger_instance:
                 self._trigger_instance.start(self._framerate)
+                for tracker in self._pulse_trackers:
+                    tracker.reset_timing()
 
         # Framerate set on each camera directly for *both* software and hardware, so they are all consistent
         # (even if it's not actually changing the cameras internal pacers in hardware trigger modes)
@@ -420,6 +425,7 @@ class CameraController:
 
         self._acquisition_start_ns = time.monotonic_ns()
         self._pulse_trackers = [PulseTracker() for _ in self.cameras]
+        self._sync_offsets = None
         self._last_arrivals_ns = [self._acquisition_start_ns] * self.nb_cameras
 
         if self.hardware_triggered:
@@ -706,16 +712,34 @@ class CameraController:
 
     # Threading
 
-    def _compute_sync_index(self) -> Optional[int]:
+    def _compute_sync_index(self, cam_idx: int, pulse: int) -> Optional[int]:
         """
-        Computes a frame index that is comparable across cameras
+        Computes a frame index that is comparable across cameras: from the trigger pulses, or only from the arrival
+        time (can be off by one between cameras) without hardware trigger or until the cameras are aligned
         """
         if self._acquisition_start_ns is None or not self._framerate or self._framerate <= 0:
             return None
 
+        now_ns = time.monotonic_ns()
         period_ns = 1e9 / self._framerate
-        elapsed_ns = time.monotonic_ns() - self._acquisition_start_ns
-        return round(elapsed_ns / period_ns)
+        time_index = round((now_ns - self._acquisition_start_ns) / period_ns)
+
+        if not self.hardware_triggered:
+            return time_index
+
+        with self._sync_lock:
+            restarts = [t.restarts for t in self._pulse_trackers]
+
+            if self._sync_offsets is None or restarts != self._sync_restarts:
+                self._sync_offsets = None
+                pulses = common_pulse(self._pulse_trackers, period_ns, now_ns)
+
+                if pulses is not None:
+                    index = time_index + pulses[cam_idx] - pulse
+                    self._sync_offsets = [index - p for p in pulses]
+                    self._sync_restarts = restarts
+
+            return time_index if self._sync_offsets is None else pulse + self._sync_offsets[cam_idx]
 
     def _enqueue_write(self, cam_idx: int, pulse: int, frame: np.ndarray, frame_data: Dict[str, Any]):
 
@@ -775,7 +799,7 @@ class CameraController:
                     self._last_arrivals_ns[cam_idx] = arrival_ns
 
                     pulse = tracker.update(frame_data.get('frame_number'), frame_data.get('timestamp'), arrival_ns)
-                    frame_data['sync_index'] = self._compute_sync_index()
+                    frame_data['sync_index'] = self._compute_sync_index(cam_idx, pulse)
 
                     # Update the shared buffer for any other thread to read
                     with lock:

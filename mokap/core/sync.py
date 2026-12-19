@@ -29,6 +29,20 @@ class PulseTracker:
         self._last_number: Optional[int] = None
         self._last_timestamp: Optional[int] = None
 
+        self._settling = 0      # Frames left to ignore for the timing
+        self._restarts = 0
+
+    def reset_timing(self, settle: int = 3):
+        """
+        Forget the trigger period (when the framerate changes), the count continues.
+        The first few frames can still be from the old framerate: they are counted but not used for timing.
+        """
+        with self._lock:
+            self._arrivals.clear()
+            self._ticks_per_pulse.clear()
+            self._settling = settle
+            self._restarts += 1
+
     def update(self, frame_number: Optional[int], timestamp: Optional[int], arrival_ns: int) -> int:
         """Register a new frame, return its pulse count."""
 
@@ -40,6 +54,7 @@ class PulseTracker:
                 # Camera was stopped and restarted (e.g. ROI change)
                 self._arrivals.clear()
                 self._ticks_per_pulse.clear()
+                self._restarts += 1
 
             else:
                 if None not in (frame_number, self._last_number):
@@ -51,7 +66,7 @@ class PulseTracker:
                     if len(self._ticks_per_pulse) >= 5:
                         step = max(step, round(ticks / median(self._ticks_per_pulse)))
 
-                    if ticks > 0:
+                    if ticks > 0 and not self._settling:
                         self._ticks_per_pulse.append(ticks / step)
 
             self._count += step
@@ -59,7 +74,10 @@ class PulseTracker:
             self._last_number = frame_number
             self._last_timestamp = timestamp
 
-            self._arrivals.append((self._count, arrival_ns))
+            if self._settling:
+                self._settling -= 1
+            else:
+                self._arrivals.append((self._count, arrival_ns))
 
             return self._count
 
@@ -67,6 +85,11 @@ class PulseTracker:
     def count(self) -> int:
         """Pulse count of the latest frame."""
         return self._count
+
+    @property
+    def restarts(self) -> int:
+        """Changes when the count can't be compared to the other cameras' as before (camera or timing restarted)."""
+        return self._restarts
 
     def origin(self, period_ns: float, now_ns: int) -> Optional[float]:
         """Arrival time of (virtual) pulse 0 (or None if not enough recent frames to know)."""
