@@ -2,7 +2,7 @@ import logging
 from typing import Union, Optional
 import numpy as np
 from PySide6.QtCore import QObject, Signal, Slot
-from lucida import CameraModel
+from lucida import CameraModel, Extrinsics
 from lucida.calibration import MonocularCalibrationTool, CharucoBoard, ChessBoard, Profile
 from lucida.geometry import project_full
 from mokap.gui.workers import IndexedDetection, SOLVE_LOCK
@@ -44,7 +44,9 @@ class MonocularWorker(QObject):
         self._board = calibration_board
         self._profile = profile if profile is not None else Profile.load('macro')
 
-        self._tool = MonocularCalibrationTool(camera_model, calibration_board, profile=self._profile)
+        # Keep what the solves start from to check against
+        self._reference = camera_model.intrinsics.copy()
+        self._tool = self._create_tool()
 
         self._paused = False
         self._rig_refined = rig_refined
@@ -221,8 +223,16 @@ class MonocularWorker(QObject):
         self._profile = profile
         self._rebuild_tool()
 
+    def _create_tool(self) -> 'MonocularCalibrationTool':
+
+        reference = CameraModel(self._reference.copy(), Extrinsics(), name=self._camera_model.name)
+
+        tool = MonocularCalibrationTool(reference, self._board, profile=self._profile)
+        tool.camera = self._camera_model
+        return tool
+
     def _rebuild_tool(self):
-        self._tool = MonocularCalibrationTool(self._camera_model, self._board, profile=self._profile)
+        self._tool = self._create_tool()
         self._known_version = self._camera_model.intrinsics.version
         self._latest_detection = None
         self.clear_samples()
@@ -239,6 +249,7 @@ class MonocularWorker(QObject):
         self._auto_sample = False  # prevent overwriting what was just loaded
         self._auto_compute = False
 
+        self._reference = self._camera_model.intrinsics.copy()
         self._tool.resync()
         self._known_version = self._camera_model.intrinsics.version
         self._accepted_since_compute = 0
